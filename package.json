@@ -1,6 +1,6 @@
 {
   "name": "eclipse-launcher",
-  "version": "1.23.71",
+  "version": "1.23.72",
   "description": "Eclipse Minecraft Launcher",
   "main": "src/main.js",
   "scripts": {
