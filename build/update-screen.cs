@@ -26,7 +26,7 @@ internal static class UpdateScreen
             launchedAt = DateTime.Now;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            var form = new Form { Text = "Eclipse Launcher", FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(820, 520), BackColor = Color.FromArgb(8, 13, 25), TopMost = true, ShowInTaskbar = true };
+            var form = new Form { Text = "Night Launcher", FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(820, 520), BackColor = Color.FromArgb(8, 13, 25), TopMost = true, ShowInTaskbar = true };
             var picture = new PictureBox { Location = new Point(22, 22), Size = new Size(776, 436), SizeMode = PictureBoxSizeMode.Zoom, BackColor = form.BackColor, Image = Image.FromFile(imagePath) };
             picture.Region = RoundedRegion(picture.Width, picture.Height, 20);
             form.Controls.Add(picture);
@@ -40,7 +40,7 @@ internal static class UpdateScreen
                     try { using (Process.GetProcessById(parentPid)) { return; } }
                     catch { parentExited = true; }
                 }
-                var relaunched = Process.GetProcessesByName("Eclipse Launcher")
+                var relaunched = Process.GetProcessesByName("Night Launcher")
                     .Where(p => { try { return p.StartTime > launchedAt; } catch { return false; } }).ToArray();
                 foreach (var process in relaunched) process.Dispose();
                 if (relaunched.Length > 0)

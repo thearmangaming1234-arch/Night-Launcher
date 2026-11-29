@@ -1,7 +1,7 @@
 {
-  "name": "eclipse-launcher",
-  "version": "1.23.72",
-  "description": "Eclipse Minecraft Launcher",
+  "name": "night-launcher",
+  "version": "1.26.3",
+  "description": "Night Minecraft Launcher",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
@@ -20,7 +20,7 @@
   },
   "build": {
     "appId": "com.eclipse.launcher",
-    "productName": "Eclipse Launcher",
+    "productName": "Night Launcher",
     "publish": {
       "provider": "github",
       "owner": "eclipse-launcher",
@@ -39,14 +39,14 @@
         "to": "EclipseUpdateScreen.exe"
       },
       {
-        "from": "assets/eclipse-updating-screen.jpg",
-        "to": "eclipse-updating-screen.jpg"
+        "from": "assets/night-updating-screen.jpg",
+        "to": "night-updating-screen.jpg"
       }
     ],
     "win": {
-      "icon": "assets/favicon.ico",
+      "icon": "assets/icon.ico",
       "target": "nsis",
-      "artifactName": "Eclipse-Launcher-Setup-${version}.${ext}"
+      "artifactName": "Night-Launcher-Setup-${version}.${ext}"
     },
     "nsis": {
       "oneClick": false,
@@ -55,9 +55,9 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": false,
       "createStartMenuShortcut": false,
-      "shortcutName": "Eclipse Launcher",
-      "installerIcon": "assets/favicon.ico",
-      "uninstallerIcon": "assets/favicon.ico",
+      "shortcutName": "Night Launcher",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
       "installerHeader": "build/installerHeader.bmp",
       "installerSidebar": "build/installerSidebar.bmp",
       "uninstallerSidebar": "build/installerSidebar.bmp",

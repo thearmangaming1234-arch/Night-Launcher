@@ -78,8 +78,12 @@ contextBridge.exposeInMainWorld('eclipse', {
   },
   mods: {
     list: folder => ipcRenderer.invoke('mods:list', folder),
+    checkUpdates: folder => ipcRenderer.invoke('mods:check-updates', folder),
+    update: (folder, updates) => ipcRenderer.invoke('mods:update', folder, updates),
     openFolder: (folder, assetType) => ipcRenderer.invoke('mods:open-folder', folder, assetType),
     listAssets: (folder, assetType) => ipcRenderer.invoke('mods:assets-list', folder, assetType),
+    checkAssetUpdates: (folder, assetType) => ipcRenderer.invoke('mods:assets-check-updates', folder, assetType),
+    updateAssets: (folder, assetType, updates) => ipcRenderer.invoke('mods:assets-update', folder, assetType, updates),
     removeAsset: (folder, fileName, assetType) => ipcRenderer.invoke('mods:assets-remove', folder, fileName, assetType),
     installAsset: (folder, projectId, assetType) => ipcRenderer.invoke('mods:assets-install', folder, projectId, assetType),
     setEnabled: (folder, fileName, enabled) => ipcRenderer.invoke('mods:set-enabled', folder, fileName, enabled),

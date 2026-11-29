@@ -1,7 +1,7 @@
 Add-Type -AssemblyName System.Drawing
 
 $buildDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
-$logoPath = Join-Path (Split-Path -Parent $buildDirectory) 'assets/EclipseLogo+Name397x165.png'
+$logoPath = Join-Path (Split-Path -Parent $buildDirectory) 'assets/nightlogo-plus-name_spaced.png'
 
 function New-InstallerBitmap([int]$width, [int]$height, [string]$outputPath, [bool]$isSidebar) {
   $bitmap = [System.Drawing.Bitmap]::new($width, $height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
@@ -29,7 +29,9 @@ function New-InstallerBitmap([int]$width, [int]$height, [string]$outputPath, [bo
     $graphics.DrawArc($ring, 38, 118, 88, 88, 35, 290)
 
     $logo = [System.Drawing.Image]::FromFile($logoPath)
-    $graphics.DrawImage($logo, [System.Drawing.Rectangle]::new(10, 18, 144, 60))
+    $logoWidth = 154
+    $logoHeight = [int][Math]::Round($logo.Height * ($logoWidth / $logo.Width))
+    $graphics.DrawImage($logo, [System.Drawing.Rectangle]::new(5, 20, $logoWidth, $logoHeight))
     $logo.Dispose()
 
     $titleFont = [System.Drawing.Font]::new('Segoe UI Semibold', 10, [System.Drawing.FontStyle]::Bold)
@@ -38,12 +40,14 @@ function New-InstallerBitmap([int]$width, [int]$height, [string]$outputPath, [bo
     $lavender = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(185, 172, 220))
     $graphics.DrawString('YOUR NEXT WORLD', $titleFont, $white, 22, 229)
     $graphics.DrawString('Play. Explore. Build.', $copyFont, $lavender, 22, 249)
-    $graphics.DrawString('ECLIPSE LAUNCHER', $copyFont, $lavender, 22, 287)
+    $graphics.DrawString('NIGHT LAUNCHER', $copyFont, $lavender, 22, 287)
     $titleFont.Dispose(); $copyFont.Dispose(); $white.Dispose(); $lavender.Dispose()
     $ringGlow.Dispose(); $ring.Dispose()
   } else {
     $logo = [System.Drawing.Image]::FromFile($logoPath)
-    $graphics.DrawImage($logo, [System.Drawing.Rectangle]::new(4, 1, 144, 55))
+    $logoWidth = 148
+    $logoHeight = [int][Math]::Round($logo.Height * ($logoWidth / $logo.Width))
+    $graphics.DrawImage($logo, [System.Drawing.Rectangle]::new(1, [int](($height - $logoHeight) / 2), $logoWidth, $logoHeight))
     $logo.Dispose()
   }
 

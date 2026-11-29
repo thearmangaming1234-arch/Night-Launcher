@@ -4,6 +4,7 @@ let launcherWindowActive=document.hasFocus();
 let quickLaunchLevel='min';
 let quickLaunchActive=false;
 const wheelScrollAnimations=new WeakMap();
+const activeWheelScrollElements=new Set();
 function isScrollableForWheel(element,deltaY){
   if(!(element instanceof HTMLElement))return false;
   if(element.scrollHeight<=element.clientHeight+1)return false;
@@ -24,7 +25,7 @@ function findWheelScrollTarget(path,deltaY){
 function animateWheelScroll(element,deltaY){
   let state=wheelScrollAnimations.get(element);
   if(!state){
-    state={target:element.scrollTop,frame:0};
+    state={target:element.scrollTop,frame:0,lastAppliedTop:element.scrollTop};
     wheelScrollAnimations.set(element,state);
   }
   const maxScroll=element.scrollHeight-element.clientHeight;
@@ -35,19 +36,55 @@ function animateWheelScroll(element,deltaY){
     if(Math.abs(remaining)<0.6){
       element.scrollTop=state.target;
       state.frame=0;
+      state.lastAppliedTop=element.scrollTop;
+      activeWheelScrollElements.delete(element);
+      wheelScrollAnimations.delete(element);
       return;
     }
     // Ease discrete mouse-wheel notches over a few frames; trackpads continue
     // using Chromium's native high-resolution scrolling path.
     element.scrollTop+=remaining*0.28;
+    state.lastAppliedTop=element.scrollTop;
     state.frame=requestAnimationFrame(step);
   };
+  activeWheelScrollElements.add(element);
   state.frame=requestAnimationFrame(step);
 }
 function stopWheelScrollAnimation(element){
   const state=wheelScrollAnimations.get(element);
   if(state){cancelAnimationFrame(state.frame);wheelScrollAnimations.delete(element);}
+  activeWheelScrollElements.delete(element);
 }
+function pointerIsOnScrollbar(event,element){
+  if(!(element instanceof HTMLElement)||element.scrollHeight<=element.clientHeight+1)return false;
+  const style=getComputedStyle(element);
+  if(!['auto','scroll','overlay'].includes(style.overflowY))return false;
+  const borderLeft=parseFloat(style.borderLeftWidth)||0;
+  const borderRight=parseFloat(style.borderRightWidth)||0;
+  const width=element.offsetWidth-element.clientWidth-borderLeft-borderRight;
+  if(width<=0)return false;
+  const rect=element.getBoundingClientRect();
+  const left=style.direction==='rtl'?rect.left+borderLeft:rect.right-borderRight-width;
+  const top=rect.top+(parseFloat(style.borderTopWidth)||0);
+  const bottom=rect.bottom-(parseFloat(style.borderBottomWidth)||0);
+  return event.clientX>=left&&event.clientX<=left+width&&event.clientY>=top&&event.clientY<=bottom;
+}
+document.addEventListener('pointerdown',event=>{
+  // Native scrollbar dragging changes scrollTop directly. Cancel any pending
+  // wheel easing first so its next animation frame cannot pull the thumb back.
+  for(const element of activeWheelScrollElements){
+    if(pointerIsOnScrollbar(event,element))stopWheelScrollAnimation(element);
+  }
+},true);
+document.addEventListener('scroll',event=>{
+  const element=event.target;
+  if(!(element instanceof HTMLElement))return;
+  const state=wheelScrollAnimations.get(element);
+  if(state?.frame&&Math.abs(element.scrollTop-state.lastAppliedTop)>1){
+    // Keyboard, scrollbar, layout, or another native scroll source took over.
+    stopWheelScrollAnimation(element);
+  }
+},true);
 document.addEventListener('wheel',event=>{
   if(event.defaultPrevented||event.ctrlKey||event.metaKey||event.shiftKey||!event.cancelable||!event.deltaY)return;
   const target=event.target instanceof Element?event.target:null;
@@ -64,7 +101,7 @@ document.addEventListener('wheel',event=>{
   if(!coarseWheel){
     for(const node of event.composedPath()){
       const state=node instanceof HTMLElement?wheelScrollAnimations.get(node):null;
-      if(state){cancelAnimationFrame(state.frame);wheelScrollAnimations.delete(node);}
+      if(state)stopWheelScrollAnimation(node);
     }
     return;
   }
@@ -134,13 +171,22 @@ let modSearchRequestId=0;
 let modSearchDebounceTimer=null;
 let activeModsCategory='mods';
 let activeModsTab='installed';
+let modsPagePerformanceMode=true;
 let installedModsCache=[];
 let installedModsCacheFolder=null;
 let installedModsCacheFailed=false;
+const modUpdateCache=new Map();
+const modUpdateCheckRequests=new Map();
+let activeModUpdateState={folder:'',updates:[],blockedCount:0,checking:false,error:'',signature:'',checkedAt:0};
+let modUpdateRequestId=0;
+let modUpdateUpdating=false;
 const installedAssetCaches={resourcepack:[],shader:[]};
 const installedAssetCacheFolders={resourcepack:null,shader:null};
 const installedAssetCacheFailed={resourcepack:false,shader:false};
 const assetListRequestIds={resourcepack:0,shader:0};
+const assetUpdateCache=new Map();
+const assetUpdateCheckRequests=new Map();
+let activeAssetUpdateState={folder:'',assetType:'',updates:[],checking:false,error:'',signature:'',checkedAt:0};
 let installedModFilter='all';
 let installedModSort='newest';
 let installedModQuery='';
@@ -210,9 +256,9 @@ const legacyInstanceIconNames={
 
 const $=s=>document.querySelector(s);
 const $$=s=>document.querySelectorAll(s);
-window.eclipse.app.version().then(version=>{$('#launcherVersion').textContent=`Eclipse v${version}`;}).catch(()=>{});
+window.eclipse.app.version().then(version=>{$('#launcherVersion').textContent=`Night v${version}`;}).catch(()=>{});
 window.eclipse.updates.onAvailable(version=>{
-  $('#updateVersion').textContent=`Eclipse v${version}`;
+  $('#updateVersion').textContent=`Night v${version}`;
   $('#updateCard').hidden=false;
 });
 window.eclipse.updates.onReady(()=>{
@@ -244,11 +290,12 @@ $('#updateChangelogOkay').onclick=()=>$('#updateChangelogDialog').hidden=true;
 $('#updateInstallButton').disabled=true;
 $('#updateInstallButton').onclick=()=>window.eclipse.updates.install().catch(error=>showInstanceNotice(`Could not start the update: ${error.message}`));
 $('#discordCommunityLink').onclick=()=>window.eclipse.community.open('discord').catch(error=>showInstanceNotice(`Could not open Discord: ${error.message}`));
-$('#websiteCommunityLink').onclick=()=>window.eclipse.community.open('website').catch(error=>showInstanceNotice(`Could not open the Eclipse website: ${error.message}`));
+$('#websiteCommunityLink').onclick=()=>window.eclipse.community.open('website').catch(error=>showInstanceNotice(`Could not open the Night website: ${error.message}`));
 $('#reportBugDiscord').onclick=()=>window.eclipse.community.open('discord').catch(error=>showInstanceNotice(`Could not open Discord: ${error.message}`));
 
 async function init(){
   const settings=await window.eclipse.settings.get();
+  modsPagePerformanceMode=settings.modsPagePerformanceMode!==false;
   savedModsInstanceFolder=settings.modsInstanceFolder||'';
   pinnedInstanceFolders=settings.pinnedInstances||[];
   performanceModsEnabledByDefault=settings.performanceModsEnabledByDefault===true;
@@ -352,9 +399,15 @@ function setupModsPage(){
   $('#installedModSort').onchange=event=>{
     installedModSort=['newest','oldest','name-asc','name-desc'].includes(event.target.value)?event.target.value:'newest';
     const labels={newest:'Newest first',oldest:'Oldest first','name-asc':'Name: A to Z','name-desc':'Name: Z to A'};
-    $('#installedModSortTrigger').setAttribute('aria-label',`Sort installed mods: ${labels[installedModSort]}`);
-    renderFilteredInstalledMods();
+    const categoryLabel=activeModsCategory==='resourcepack'?'resource packs':activeModsCategory==='shader'?'shaders':'mods';
+    $('#installedModSortTrigger').setAttribute('aria-label',`Sort installed ${categoryLabel}: ${labels[installedModSort]}`);
+    if(activeModsCategory==='mods')renderFilteredInstalledMods();else renderInstalledAssets(activeModsCategory);
   };
+  $('#modUpdatesButton').onclick=()=>openModUpdatesDialog();
+  $('#modsPerformanceModeButton').onclick=()=>setModsPagePerformanceMode(!modsPagePerformanceMode);
+  $('#modUpdatesCancel').onclick=closeModUpdatesDialog;
+  $('#modUpdatesDialog').onclick=event=>{if(event.target.id==='modUpdatesDialog')closeModUpdatesDialog();};
+  $('#modUpdatesConfirm').onclick=updateAvailableMods;
   $('#modResults').onclick=handleModrinthAction;
   $('#modDiscoveryLoadMore').onclick=()=>loadModDiscovery();
   if(!modDiscoveryScrollBound){
@@ -368,7 +421,28 @@ function setupModsPage(){
   $('#removeModCancel').onclick=closeRemoveModDialog;
   $('#removeModDialog').onclick=event=>{if(event.target.id==='removeModDialog')closeRemoveModDialog();};
   $('#removeModConfirm').onclick=confirmRemoveMod;
+  applyModsPagePerformanceMode();
   updateModInstanceStatus();
+}
+
+function applyModsPagePerformanceMode(){
+  const installedView=$('#installedModsView');
+  const button=$('#modsPerformanceModeButton');
+  if(!installedView||!button)return;
+  const enabled=modsPagePerformanceMode;
+  installedView.classList.toggle('mods-performance-mode',enabled);
+  button.classList.toggle('active',modsPagePerformanceMode);
+  button.setAttribute('aria-pressed',String(modsPagePerformanceMode));
+  $('#modsPerformanceModeState').textContent=modsPagePerformanceMode?'On':'Off';
+  const categoryName=activeModsCategory==='resourcepack'?'resource pack':activeModsCategory==='shader'?'shader':'mod';
+  button.title=`Installed-content performance mode is ${modsPagePerformanceMode?'on':'off'}. ${modsPagePerformanceMode?`Installed ${categoryName} panels use solid backgrounds.`:`Installed ${categoryName} panels use the selected glass effect.`}`;
+}
+
+async function setModsPagePerformanceMode(enabled){
+  modsPagePerformanceMode=Boolean(enabled);
+  applyModsPagePerformanceMode();
+  try{await window.eclipse.settings.set({modsPagePerformanceMode});}
+  catch(error){showInstanceNotice(`Could not save the installed-content performance setting: ${error.message}`);}
 }
 
 function loaderLogoAsset(loader){
@@ -396,6 +470,7 @@ function setModsTab(tab){
 function setModsCategory(category){
   if(!['mods','resourcepack','shader'].includes(category))return;
   if(activeModsCategory===category)return;
+  if(!$('#modUpdatesDialog').hidden&&!modUpdateUpdating)closeModUpdatesDialog();
   activeModsCategory=category;
   const categories=[['mods','#modCategoryMods'],['resourcepack','#modCategoryResourcepacks'],['shader','#modCategoryShaders']];
   for(const [key,selector] of categories){
@@ -417,7 +492,14 @@ function setModsCategory(category){
   $('#openModsFolder').title=pack?'Open resource packs folder':asset?'Open shader packs folder':'Open mods folder';
   $('#openModsFolder').setAttribute('aria-label',pack?'Open selected instance resource packs folder':asset?'Open selected instance shader packs folder':'Open selected instance mods folder');
   $('#installedModFilters').hidden=asset;
-  $('.installed-mod-sort').hidden=asset;
+  $('#modUpdatesButton').hidden=false;
+  $('.installed-mod-sort').hidden=false;
+  const categoryLabel=pack?'resource packs':asset?'shaders':'mods';
+  const sortLabel=$('#installedModSort option:checked')?.textContent||'Newest to oldest';
+  $('#installedModSortTrigger').setAttribute('aria-label',`Sort installed ${categoryLabel}: ${sortLabel}`);
+  $('#installedModSortMenu').setAttribute('aria-label',`Sort installed ${categoryLabel}`);
+  applyModsPagePerformanceMode();
+  updateModUpdatesButton();
   $('#installedModSearch').value='';
   installedModQuery='';
   $('#modSearch').value='';
@@ -454,9 +536,9 @@ async function refreshInstalledMods(){
   const folder=$('#modInstance').value;
   const instance=instances.find(item=>item.folder===folder);
   const list=$('#modList');
-  if(!instance){installedModsCache=[];installedModsCacheFolder=null;if(activeModsCategory==='mods'&&activeModsTab==='installed')list.innerHTML='<div class="mod-empty-card">No instances were found. Add an instance before managing mods.</div>';updateAssetCounts();updateModInstanceStatus(false);return;}
+  if(!instance){installedModsCache=[];installedModsCacheFolder=null;activeModUpdateState={folder:'',updates:[],checking:false,error:'',signature:'',checkedAt:0};updateModUpdatesButton();if(activeModsCategory==='mods'&&activeModsTab==='installed')list.innerHTML='<div class="mod-empty-card">No instances were found. Add an instance before managing mods.</div>';updateAssetCounts();updateModInstanceStatus(false);return;}
   if(String(instance.loader||'').toLowerCase()==='vanilla'){
-    installedModsCache=[];installedModsCacheFolder=folder;installedModsCacheFailed=false;updateAssetCounts();updateModInstanceStatus(Boolean(instance.installed));
+    installedModsCache=[];installedModsCacheFolder=folder;installedModsCacheFailed=false;activeModUpdateState={folder,updates:[],checking:false,error:'',signature:'',checkedAt:Date.now()};updateModUpdatesButton();updateAssetCounts();updateModInstanceStatus(Boolean(instance.installed));
     const explanation=`<div class="mod-empty-card"><span class="mod-empty-icon">ⓘ</span><h3>Vanilla instances do not support mods</h3><p>Choose a Fabric or Forge instance to browse and manage mods.</p></div>`;
     if(activeModsTab==='installed')list.innerHTML=explanation;else{$('#modDiscoverySentinel').hidden=true;$('#modResults').innerHTML=explanation;}
     $('#modSearchMessage').textContent='Mods require a Fabric or Forge instance.';
@@ -473,6 +555,7 @@ async function refreshInstalledMods(){
     installedModsCacheFailed=false;
     updateModInstanceStatus(result.installed);
     if(!result.installed){
+      activeModUpdateState={folder,updates:[],checking:false,error:'',signature:'',checkedAt:Date.now()};updateModUpdatesButton();
       updateAssetCounts();
       if(activeModsCategory==='mods'&&activeModsTab==='installed')list.innerHTML=`<div class="mod-empty-card"><span class="mod-empty-icon">↓</span><h3>${escapeHtml(instance.name||instance.folder)} isn’t installed</h3><p>Install the instance from Home first. Once it’s ready, its mods will appear here.</p></div>`;
       else if(activeModsCategory==='mods'&&activeModsTab==='modrinth')renderCurrentModrinthView();
@@ -483,16 +566,237 @@ async function refreshInstalledMods(){
     else updateAssetCounts();
     if(activeModsCategory==='mods'&&activeModsTab==='installed')renderFilteredInstalledMods();
     else if(activeModsCategory==='mods'&&activeModsTab==='modrinth')renderCurrentModrinthView();
+    if(activeModsCategory==='mods')checkModUpdates(folder,false,result.mods);
   }catch(error){
     if(folder!==$('#modInstance').value)return;
     installedModsCache=[];
     installedModsCacheFolder=null;
     installedModsCacheFailed=true;
+    activeModUpdateState={folder,updates:[],checking:false,error:'',signature:'',checkedAt:0};updateModUpdatesButton();
     updateAssetCounts();
     if(activeModsCategory==='mods'&&activeModsTab==='installed'){
       list.innerHTML=`<div class="mod-empty-card mod-error"><h3>Couldn’t read this instance’s mods</h3><p>${escapeHtml(error.message)}</p><button class="mod-inline-link" type="button" data-retry-mods>Try again</button></div>`;
       list.querySelector('[data-retry-mods]').onclick=refreshInstalledMods;
     }else if(activeModsCategory==='mods'&&activeModsTab==='modrinth')renderCurrentModrinthView();
+  }
+}
+
+function modUpdateSignature(folder,mods){
+  return `${folder}|${(mods||[]).map(mod=>`${mod.fileName}:${mod.modifiedAt||0}`).join('|')}`;
+}
+
+function updateModUpdatesButton(){
+  const button=$('#modUpdatesButton');
+  const badge=$('#modUpdatesCount');
+  if(!button||!badge)return;
+  const assetType=activeModsCategory==='mods'?'':activeModsCategory;
+  const asset=Boolean(assetType);
+  const state=asset?activeAssetUpdateState:activeModUpdateState;
+  const current=state.folder===$('#modInstance').value&&(!asset||state.assetType===assetType);
+  const selectedInstance=instances.find(item=>item.folder===$('#modInstance').value);
+  const supportsMods=String(selectedInstance?.loader||'Fabric').toLowerCase()!=='vanilla';
+  button.classList.toggle('is-checking',Boolean(state.checking));
+  const failed=asset?installedAssetCacheFailed[assetType]:installedModsCacheFailed;
+  button.disabled=Boolean(state.checking||modUpdateUpdating||modInstallBusy||!current||(!asset&&!supportsMods)||selectedInstance?.installed===false||failed);
+  badge.hidden=Boolean(state.checking||!current||!state.updates.length);
+  badge.textContent=String(state.updates.length);
+  const typeLabel=assetType==='resourcepack'?'resource pack':assetType==='shader'?'shader':'mod';
+  const pluralLabel=assetType==='resourcepack'?'resource packs':assetType==='shader'?'shaders':'mods';
+  const label=state.checking?`Checking installed ${pluralLabel} for updates…`:state.error?`Could not check for ${pluralLabel} updates. Click to retry.`:state.updates.length?`${state.updates.length} compatible ${typeLabel} update${state.updates.length===1?'':'s'} available`:`Check for ${pluralLabel} updates`;
+  button.title=label;
+  button.setAttribute('aria-label',label);
+}
+
+function renderModUpdatesDialog(){
+  const assetType=activeModsCategory==='mods'?'':activeModsCategory;
+  const state=assetType?activeAssetUpdateState:activeModUpdateState;
+  const typeLabel=assetType==='resourcepack'?'resource pack':assetType==='shader'?'shader':'mod';
+  const pluralLabel=assetType==='resourcepack'?'resource packs':assetType==='shader'?'shaders':'mods';
+  const list=$('#modUpdatesList');
+  const confirm=$('#modUpdatesConfirm');
+  const cancel=$('#modUpdatesCancel');
+  const description=$('#modUpdatesDescription');
+  const error=$('#modUpdatesError');
+  confirm.disabled=Boolean(state.checking||modUpdateUpdating||(modInstallBusy&&!modUpdateUpdating)||state.error||!state.updates.length);
+  cancel.disabled=Boolean(modUpdateUpdating);
+  error.hidden=!state.error;
+  error.textContent=state.error||'';
+  if(modUpdateUpdating){
+    description.textContent=`Downloading and verifying selected ${pluralLabel}. Your existing files are kept until every update is ready.`;
+    confirm.textContent='Updating…';
+    list.innerHTML=`<div class="mod-update-empty"><span class="mod-spinner"></span> Downloading compatible ${pluralLabel}…</div>`;
+    return;
+  }
+  confirm.textContent=state.updates.length?`Update ${state.updates.length} ${typeLabel}${state.updates.length===1?'':'s'}`:'Update';
+  if(state.checking){description.textContent=`Checking exact installed ${assetType?'ZIP':'JAR'} hashes against Modrinth…`;list.innerHTML=`<div class="mod-update-empty"><span class="mod-spinner"></span> Checking installed ${pluralLabel}…</div>`;return;}
+  if(state.error){description.textContent=`Modrinth could not be reached. Your installed ${pluralLabel} have not been changed.`;list.innerHTML='<div class="mod-update-empty">Check your connection and try again.</div>';return;}
+  if(!state.updates.length){description.textContent=state.blockedCount?'Some newer versions need required mod versions that are not installed yet.':`All recognized ${pluralLabel} are up to date for this instance.`;list.innerHTML=`<div class="mod-update-empty">${state.blockedCount?'No updates are ready. Install the required mods first, then check again.':`No compatible ${pluralLabel} updates are available right now.`}</div>`;return;}
+  description.textContent=`${state.updates.length} compatible update${state.updates.length===1?'':'s'} for this instance.${state.blockedCount?` ${state.blockedCount} more need required mods first.`:''}`;
+  list.innerHTML=state.updates.map(update=>{
+    const initial=escapeHtml((update.name||'?').slice(0,1).toUpperCase());
+    const icon=update.icon?`<img src="${escapeHtml(update.icon)}" alt="" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span hidden>${initial}</span>`:initial;
+    const source=assetType?'Matched by exact ZIP hash':installedModsCache.find(mod=>mod.fileName===update.fileName)?.modrinthProjectId?'Modrinth tracked':'Matched by exact JAR hash';
+    const size=Number(update.size)>0?`${(Number(update.size)/1024/1024).toFixed(1)} MB`:'';
+    const notes=update.changelog?`<details class="mod-update-notes"><summary>Release notes</summary><p>${escapeHtml(update.changelog)}</p></details>`:'';
+    return `<article class="mod-update-item"><div class="mod-update-item-icon">${icon}</div><div class="mod-update-item-copy"><strong>${escapeHtml(update.name)}</strong><small>${escapeHtml(source)}${size?` · ${size}`:''}</small><code>${escapeHtml(update.fileName)}</code>${notes}</div><div class="mod-update-version"><span>${escapeHtml(update.currentVersion||'Installed')}</span><span aria-hidden="true">→</span><b>${escapeHtml(update.version||'New version')}</b></div></article>`;
+  }).join('');
+}
+
+async function checkModUpdates(folder,force=false,mods=installedModsCache){
+  const signature=modUpdateSignature(folder,mods);
+  const cached=modUpdateCache.get(folder);
+  if(!force&&cached&&cached.signature===signature&&Date.now()-cached.checkedAt<5*60*1000){
+    activeModUpdateState={...cached,checking:false,error:''};
+    if(folder===$('#modInstance').value){updateModUpdatesButton();if(activeModsCategory==='mods'&&activeModsTab==='installed')renderFilteredInstalledMods();if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+    return activeModUpdateState;
+  }
+  if(modUpdateCheckRequests.has(folder))return modUpdateCheckRequests.get(folder);
+  const requestId=++modUpdateRequestId;
+  activeModUpdateState={folder,updates:cached?.signature===signature?cached.updates:[],checking:true,error:'',signature,checkedAt:0};
+  if(folder===$('#modInstance').value){updateModUpdatesButton();if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+  const request=window.eclipse.mods.checkUpdates(folder).then(result=>{
+    const state={folder,updates:Array.isArray(result?.updates)?result.updates:[],blockedCount:Number(result?.blockedCount)||0,checking:false,error:'',signature,checkedAt:Date.now()};
+    modUpdateCache.set(folder,state);
+    if(requestId===modUpdateRequestId||folder===$('#modInstance').value)activeModUpdateState=state;
+    return state;
+  }).catch(error=>{
+    const state={folder,updates:[],checking:false,error:error.message||'Could not reach Modrinth.',signature,checkedAt:0};
+    if(folder===$('#modInstance').value)activeModUpdateState=state;
+    return state;
+  }).finally(()=>{
+    if(modUpdateCheckRequests.get(folder)===request)modUpdateCheckRequests.delete(folder);
+    if(folder===$('#modInstance').value){updateModUpdatesButton();if(activeModsCategory==='mods'&&activeModsTab==='installed')renderFilteredInstalledMods();if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+  });
+  modUpdateCheckRequests.set(folder,request);
+  return request;
+}
+
+function assetUpdateKey(folder,assetType){return `${folder}|${assetType}`;}
+function assetUpdateSignature(folder,assetType,assets){return `${folder}|${assetType}|${(assets||[]).filter(asset=>!asset.isDirectory&&!asset.builtIn).map(asset=>`${asset.fileName}:${asset.modifiedAt||0}:${asset.size||0}`).join('|')}`;}
+
+async function checkAssetUpdates(folder,assetType,assets,force=false){
+  const signature=assetUpdateSignature(folder,assetType,assets);
+  const key=assetUpdateKey(folder,assetType);
+  const cached=assetUpdateCache.get(key);
+  if(!force&&cached&&cached.signature===signature&&Date.now()-cached.checkedAt<5*60*1000){
+    activeAssetUpdateState={...cached,checking:false,error:''};
+    if(folder===$('#modInstance').value&&assetType===activeModsCategory){updateModUpdatesButton();if(activeModsTab==='installed')renderInstalledAssets(assetType);if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+    return activeAssetUpdateState;
+  }
+  if(assetUpdateCheckRequests.has(key)){
+    activeAssetUpdateState={folder,assetType,updates:cached?.signature===signature?cached.updates:[],checking:true,error:'',signature,checkedAt:0};
+    if(folder===$('#modInstance').value&&assetType===activeModsCategory){updateModUpdatesButton();if(activeModsTab==='installed')renderInstalledAssets(assetType);if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+    return assetUpdateCheckRequests.get(key);
+  }
+  const request=window.eclipse.mods.checkAssetUpdates(folder,assetType).then(result=>{
+    const state={folder,assetType,updates:Array.isArray(result?.updates)?result.updates:[],checking:false,error:'',signature,checkedAt:Date.now()};
+    assetUpdateCache.set(key,state);
+    if(folder===$('#modInstance').value&&assetType===activeModsCategory)activeAssetUpdateState=state;
+    return state;
+  }).catch(error=>{
+    const state={folder,assetType,updates:[],checking:false,error:error.message||'Could not reach Modrinth.',signature,checkedAt:0};
+    if(folder===$('#modInstance').value&&assetType===activeModsCategory)activeAssetUpdateState=state;
+    return state;
+  }).finally(()=>{
+    if(assetUpdateCheckRequests.get(key)===request)assetUpdateCheckRequests.delete(key);
+    if(folder===$('#modInstance').value&&assetType===activeModsCategory){updateModUpdatesButton();if(activeModsTab==='installed')renderInstalledAssets(assetType);if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+  });
+  assetUpdateCheckRequests.set(key,request);
+  activeAssetUpdateState={folder,assetType,updates:cached?.signature===signature?cached.updates:[],checking:true,error:'',signature,checkedAt:0};
+  if(folder===$('#modInstance').value&&assetType===activeModsCategory){updateModUpdatesButton();if(activeModsTab==='installed')renderInstalledAssets(assetType);if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();}
+  return request;
+}
+
+async function openModUpdatesDialog(){
+  const folder=$('#modInstance').value;
+  if(!folder||modUpdateUpdating||modInstallBusy)return;
+  $('#modUpdatesDialog').hidden=false;
+  if(activeModsCategory!=='mods'){
+    const assetType=activeModsCategory;
+    const assets=installedAssetCaches[assetType]||[];
+    const signature=assetUpdateSignature(folder,assetType,assets);
+    const key=assetUpdateKey(folder,assetType);
+    const cached=assetUpdateCache.get(key);
+    if(cached&&cached.signature===signature&&Date.now()-cached.checkedAt<5*60*1000)activeAssetUpdateState={...cached,checking:false,error:''};
+    else activeAssetUpdateState={folder,assetType,updates:[],checking:false,error:'',signature,checkedAt:0};
+    $('#modUpdatesTitle').textContent=`${assetType==='resourcepack'?'Resource pack':'Shader'} updates`;
+    $('#modUpdatesFootnote').textContent='Updates are matched to the selected Minecraft version. Manually added ZIP files are recognized by exact file hash; unpacked folders cannot be matched automatically.';
+    renderModUpdatesDialog();
+    $('#modUpdatesCancel').focus();
+    if(!cached||cached.signature!==signature||Date.now()-cached.checkedAt>=5*60*1000)await checkAssetUpdates(folder,assetType,assets,true);
+    return;
+  }
+  $('#modUpdatesTitle').textContent='Mod updates';
+  $('#modUpdatesFootnote').textContent='Versions are matched to this instance. Manually added JARs use exact file hashes; required dependencies must already be installed or included in this batch.';
+  const cached=modUpdateCache.get(folder);
+  const signature=modUpdateSignature(folder,installedModsCache);
+  if(cached&&cached.signature===signature&&Date.now()-cached.checkedAt<5*60*1000)activeModUpdateState={...cached,checking:false,error:''};
+  else activeModUpdateState={folder,updates:[],checking:false,error:'',signature,checkedAt:0};
+  renderModUpdatesDialog();
+  $('#modUpdatesCancel').focus();
+  if(!cached||cached.signature!==signature||Date.now()-cached.checkedAt>=5*60*1000){await checkModUpdates(folder,true,installedModsCache);}
+}
+
+function closeModUpdatesDialog(){
+  if(modUpdateUpdating)return;
+  $('#modUpdatesDialog').hidden=true;
+}
+
+async function updateAvailableMods(){
+  if(activeModsCategory!=='mods'){
+    await updateAvailableAssets(activeModsCategory);
+    return;
+  }
+  const state=activeModUpdateState;
+  if(modUpdateUpdating||modInstallBusy||!state.updates.length||state.folder!==$('#modInstance').value)return;
+  modUpdateUpdating=true;
+  modInstallBusy=true;
+  updateModUpdatesButton();
+  renderModUpdatesDialog();
+  try{
+    const result=await window.eclipse.mods.update(state.folder,state.updates.map(update=>({fileName:update.fileName,hash:update.hash,projectId:update.projectId,currentVersionId:update.currentVersionId,versionId:update.versionId})));
+    modUpdateCache.delete(state.folder);
+    $('#modUpdatesDialog').hidden=true;
+    showInstanceNotice(`Updated ${result.updated.length} mod${result.updated.length===1?'':'s'}.`);
+    // The download/replace operation is complete; clear this UI lock before
+    // rebuilding the cards so their enable, disable, and remove actions return.
+    modInstallBusy=false;
+    await refreshInstalledMods();
+  }catch(error){
+    modUpdateCache.delete(state.folder);
+    activeModUpdateState={...state,error:error.message||'The selected mods could not be updated.',checking:false};
+  }finally{
+    modUpdateUpdating=false;
+    modInstallBusy=false;
+    updateModUpdatesButton();
+    if(activeModsCategory==='mods'&&activeModsTab==='installed')renderFilteredInstalledMods();
+    if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();
+  }
+}
+
+async function updateAvailableAssets(assetType){
+  const state=activeAssetUpdateState;
+  if(!['resourcepack','shader'].includes(assetType)||modUpdateUpdating||modInstallBusy||!state.updates.length||state.folder!==$('#modInstance').value)return;
+  modUpdateUpdating=true;
+  modInstallBusy=true;
+  updateModUpdatesButton();
+  renderModUpdatesDialog();
+  try{
+    const result=await window.eclipse.mods.updateAssets(state.folder,assetType,state.updates.map(update=>({fileName:update.fileName,hash:update.hash,projectId:update.projectId,currentVersionId:update.currentVersionId,versionId:update.versionId})));
+    assetUpdateCache.delete(assetUpdateKey(state.folder,assetType));
+    $('#modUpdatesDialog').hidden=true;
+    showInstanceNotice(`Updated ${result.updated.length} ${assetType==='resourcepack'?'resource pack':'shader pack'}${result.updated.length===1?'':'s'}.`);
+    modInstallBusy=false;
+    if(state.folder===$('#modInstance').value)await refreshInstalledAssets(assetType);
+  }catch(error){
+    assetUpdateCache.delete(assetUpdateKey(state.folder,assetType));
+    activeAssetUpdateState={...state,error:error.message||'The selected assets could not be updated.',checking:false};
+  }finally{
+    modUpdateUpdating=false;
+    modInstallBusy=false;
+    updateModUpdatesButton();
+    if(activeModsCategory===assetType&&activeModsTab==='installed')renderInstalledAssets(assetType);
+    if(!$('#modUpdatesDialog').hidden)renderModUpdatesDialog();
   }
 }
 
@@ -533,6 +837,7 @@ async function refreshInstalledAssets(assetType){
       if(activeModsTab==='installed')renderInstalledAssets(assetType,result.installed);
       else renderCurrentModrinthView();
     }
+    if(result.installed)checkAssetUpdates(folder,assetType,result.assets||[]);
   }catch(error){
     if(requestId!==assetListRequestIds[assetType]||folder!==$('#modInstance').value)return;
     installedAssetCaches[assetType]=[];
@@ -568,18 +873,28 @@ function renderInstalledAssets(assetType,installed=true){
     return;
   }
   if(!assets.length){list.innerHTML='<div class="mod-empty-card"><span class="mod-empty-icon">⌕</span><h3>No installed items match this search.</h3><p>Change the search or clear it to see all installed content.</p></div>';return;}
+  assets.sort((a,b)=>{
+    if(installedModSort==='name-asc')return String(a.name||a.fileName).localeCompare(String(b.name||b.fileName),undefined,{sensitivity:'base'});
+    if(installedModSort==='name-desc')return String(b.name||b.fileName).localeCompare(String(a.name||a.fileName),undefined,{sensitivity:'base'});
+    const dateOrder=(Number(b.modifiedAt)||0)-(Number(a.modifiedAt)||0);
+    return (installedModSort==='oldest'?-dateOrder:dateOrder)||String(a.name||a.fileName).localeCompare(String(b.name||b.fileName),undefined,{sensitivity:'base'});
+  });
   list.innerHTML=assets.map(asset=>{
     const label=assetType==='resourcepack'?'Resource pack':'Shader pack';
     const size=asset.size?`${(asset.size/1024/1024).toFixed(1)} MB`:'';
     const fallback=assetType==='resourcepack'?'▧':'✧';
     const icon=asset.icon?`<img src="${escapeHtml(asset.icon)}" alt="" loading="lazy" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="mod-icon-fallback" hidden>${fallback}</span>`:`<span>${fallback}</span>`;
     const builtIn=asset.builtIn?'<span class="mod-built-in">Built-in</span>':'';
-    const remove=asset.builtIn?'':`<button class="mod-action-button remove" type="button" data-asset-remove="${escapeHtml(assetType)}" data-file-name="${escapeHtml(asset.fileName)}" data-asset-name="${escapeHtml(asset.name)}" data-is-directory="${Boolean(asset.isDirectory)}">Remove</button>`;
-    return `<article class="mod-card installed-asset-card"><div class="mod-card-icon asset-icon${asset.icon?'':' no-mod-icon'}">${icon}</div><div class="mod-card-copy"><div class="mod-card-title-row"><h3>${escapeHtml(asset.name)}</h3><span class="mod-platform-tag">${label}</span>${builtIn}</div><p>${escapeHtml(asset.description||'No description is available.')}</p><div class="mod-card-meta">${size?`<span>${size}</span>`:''}<code>${escapeHtml(asset.fileName)}</code></div></div>${remove}</article>`;
+    const update=asset.isDirectory||asset.builtIn||activeAssetUpdateState.folder!==$('#modInstance').value||activeAssetUpdateState.assetType!==assetType?null:activeAssetUpdateState.updates.find(item=>item.fileName===asset.fileName);
+    const updateButton=update?`<button class="mod-action-button update" type="button" data-asset-action="update" data-asset-type="${escapeHtml(assetType)}" data-file-name="${escapeHtml(asset.fileName)}" ${modInstallBusy||modUpdateUpdating||activeAssetUpdateState.checking?'disabled':''}>Update</button>`:'';
+    const remove=asset.builtIn?'':`<button class="mod-action-button remove" type="button" data-asset-remove="${escapeHtml(assetType)}" data-file-name="${escapeHtml(asset.fileName)}" data-asset-name="${escapeHtml(asset.name)}" data-is-directory="${Boolean(asset.isDirectory)}" ${modInstallBusy||modUpdateUpdating?'disabled':''}>Remove</button>`;
+    return `<article class="mod-card installed-asset-card"><div class="mod-card-icon asset-icon${asset.icon?'':' no-mod-icon'}">${icon}</div><div class="mod-card-copy"><div class="mod-card-title-row"><h3>${escapeHtml(asset.name)}</h3><span class="mod-platform-tag">${label}</span>${builtIn}</div><p>${escapeHtml(asset.description||'No description is available.')}</p><div class="mod-card-meta">${size?`<span>${size}</span>`:''}<code>${escapeHtml(asset.fileName)}</code></div></div><div class="mod-card-actions">${updateButton}${remove}</div></article>`;
   }).join('');
 }
 
 function handleInstalledAssetAction(event){
+  const updateButton=event.target.closest('[data-asset-action="update"]');
+  if(updateButton&&!updateButton.disabled){updateSingleInstalledAsset($('#modInstance').value,updateButton.dataset.assetType,updateButton.dataset.fileName);return;}
   const button=event.target.closest('[data-asset-remove]');
   if(!button||button.disabled)return;
   const assetType=button.dataset.assetRemove;
@@ -592,6 +907,27 @@ function handleInstalledAssetAction(event){
   $('#removeModError').hidden=true;
   $('#removeModDialog').hidden=false;
   $('#removeModCancel').focus();
+}
+
+async function updateSingleInstalledAsset(folder,assetType,fileName){
+  const update=activeAssetUpdateState.folder===folder&&activeAssetUpdateState.assetType===assetType?activeAssetUpdateState.updates.find(item=>item.fileName===fileName):null;
+  if(!update||modUpdateUpdating||modInstallBusy)return;
+  modInstallBusy=true;
+  renderInstalledAssets(assetType);
+  try{
+    await window.eclipse.mods.updateAssets(folder,assetType,[{fileName:update.fileName,hash:update.hash,projectId:update.projectId,currentVersionId:update.currentVersionId,versionId:update.versionId}]);
+    assetUpdateCache.delete(assetUpdateKey(folder,assetType));
+    modInstallBusy=false;
+    showInstanceNotice(`Updated ${update.name} to ${update.version}.`);
+    if(folder===$('#modInstance').value)await refreshInstalledAssets(assetType);
+  }catch(error){
+    assetUpdateCache.delete(assetUpdateKey(folder,assetType));
+    showInstanceNotice(`Could not update ${update.name}: ${error.message}`);
+  }finally{
+    modInstallBusy=false;
+    updateModUpdatesButton();
+    if(folder===$('#modInstance').value&&activeModsCategory===assetType)renderInstalledAssets(assetType);
+  }
 }
 
 function renderFilteredInstalledMods(){
@@ -628,7 +964,11 @@ function renderInstalledModCard(mod){
   const status=mod.enabled?'<span class="mod-state enabled">Enabled</span>':'<span class="mod-state disabled">Disabled</span>';
   const sourceTag=mod.modrinthProjectId?'<span class="mod-source-tag">Installed from Modrinth</span>':mod.builtIn?'':'<span class="mod-source-tag manual">Added manually</span>';
   const toggleLabel=`${mod.enabled?'Disable':'Enable'} ${mod.name}`;
-  const actions=mod.protectedBuiltIn?'':`<button class="mod-toggle-switch${mod.enabled?' is-on':''}" type="button" role="switch" aria-checked="${Boolean(mod.enabled)}" aria-label="${escapeHtml(toggleLabel)}" title="${escapeHtml(toggleLabel)}" data-mod-action="toggle" data-file-name="${escapeHtml(mod.fileName)}" data-enabled="${Boolean(mod.enabled)}" ${modInstallBusy?'disabled':''}><span aria-hidden="true"></span></button><button class="mod-action-button remove" type="button" data-mod-action="remove" data-file-name="${escapeHtml(mod.fileName)}" data-mod-name="${escapeHtml(mod.name)}" ${modInstallBusy?'disabled':''}>Remove</button>`;
+  const update=activeModUpdateState.folder===$('#modInstance').value?activeModUpdateState.updates.find(item=>item.fileName===mod.fileName):null;
+  const toggleAction=mod.protectedBuiltIn?'':`<button class="mod-toggle-switch${mod.enabled?' is-on':''}" type="button" role="switch" aria-checked="${Boolean(mod.enabled)}" aria-label="${escapeHtml(toggleLabel)}" title="${escapeHtml(toggleLabel)}" data-mod-action="toggle" data-file-name="${escapeHtml(mod.fileName)}" data-enabled="${Boolean(mod.enabled)}" ${modInstallBusy?'disabled':''}><span aria-hidden="true"></span></button>`;
+  const updateAction=update?`<button class="mod-action-button update" type="button" data-mod-action="update" data-file-name="${escapeHtml(mod.fileName)}" ${modInstallBusy||modUpdateUpdating||activeModUpdateState.checking?'disabled':''}>Update</button>`:'';
+  const removeAction=mod.protectedBuiltIn?'':`<button class="mod-action-button remove" type="button" data-mod-action="remove" data-file-name="${escapeHtml(mod.fileName)}" data-mod-name="${escapeHtml(mod.name)}" ${modInstallBusy?'disabled':''}>Remove</button>`;
+  const actions=`${toggleAction}${updateAction}${removeAction}`;
   return `<article class="mod-card installed-mod-card"><div class="mod-card-icon${mod.icon?'':' no-mod-icon'}">${icon}</div><div class="mod-card-copy"><div class="mod-card-title-row"><h3>${escapeHtml(mod.name)}</h3>${mod.builtIn?'<span class="mod-built-in">Built-in</span>':''}${sourceTag}${status}</div><p>${escapeHtml(mod.description)}</p><div class="mod-card-meta">${mod.version?`<span>v${escapeHtml(mod.version)}</span>`:''}<code>${escapeHtml(mod.id||mod.baseName)}</code></div></div><div class="mod-card-actions">${actions}</div></article>`;
 }
 
@@ -636,6 +976,10 @@ async function handleInstalledModAction(event){
   const button=event.target.closest('[data-mod-action]');
   if(!button||button.disabled)return;
   const folder=$('#modInstance').value;
+  if(button.dataset.modAction==='update'){
+    await updateSingleInstalledMod(folder,button.dataset.fileName);
+    return;
+  }
   if(button.dataset.modAction==='remove'){
     removeModTarget={folder,fileName:button.dataset.fileName,name:button.dataset.modName};
     $('#removeModTitle').textContent='Remove this mod?';
@@ -664,6 +1008,27 @@ async function handleInstalledModAction(event){
       else card.remove();
     }else renderFilteredInstalledMods();
   }catch(error){showInstanceNotice(`Could not change mod state: ${error.message}`);button.disabled=false;}
+}
+
+async function updateSingleInstalledMod(folder,fileName){
+  const update=activeModUpdateState.folder===folder?activeModUpdateState.updates.find(item=>item.fileName===fileName):null;
+  if(!update||modUpdateUpdating||modInstallBusy)return;
+  modInstallBusy=true;
+  renderFilteredInstalledMods();
+  try{
+    await window.eclipse.mods.update(folder,[{fileName:update.fileName,hash:update.hash,projectId:update.projectId,currentVersionId:update.currentVersionId,versionId:update.versionId}]);
+    modUpdateCache.delete(folder);
+    modInstallBusy=false;
+    showInstanceNotice(`Updated ${update.name} to ${update.version}.`);
+    if(folder===$('#modInstance').value)await refreshInstalledMods();
+  }catch(error){
+    modUpdateCache.delete(folder);
+    showInstanceNotice(`Could not update ${update.name}: ${error.message}`);
+  }finally{
+    modInstallBusy=false;
+    updateModUpdatesButton();
+    if(folder===$('#modInstance').value&&activeModsCategory==='mods'&&activeModsTab==='installed')renderFilteredInstalledMods();
+  }
 }
 
 function closeRemoveModDialog(){
@@ -884,6 +1249,7 @@ async function handleModrinthAction(event){
   const category=activeModsCategory;
   const projectId=assetType?button.dataset.assetProjectId:button.dataset.projectId;
   modInstallBusy=true;
+  updateModUpdatesButton();
   $$('#modResults [data-project-id], #modResults [data-asset-project-id]').forEach(item=>{item.disabled=true;item.textContent='Installing…';});
   try{
     const result=assetType
@@ -909,6 +1275,7 @@ async function handleModrinthAction(event){
     }
   }finally{
     modInstallBusy=false;
+    updateModUpdatesButton();
     if(folder===$('#modInstance').value&&activeModsTab==='modrinth'&&activeModsCategory===category)renderCurrentModrinthView();
     if(activeModsTab==='installed'&&folder===$('#modInstance').value){
       if(category==='mods')renderFilteredInstalledMods();
@@ -1201,11 +1568,11 @@ function showDeleteInstanceDialog(instance){
     $('#deleteInstanceTitle').textContent=instance.installed?'Delete this custom instance?':'Delete this custom instance?';
     $('#deleteInstanceDescription').textContent=instance.installed
       ? `This permanently deletes ${instance.name||instance.folder}, including its worlds, mods, settings, and downloaded files. This custom instance cannot be downloaded again.`
-      : `This custom instance has not been installed yet. Deleting it will permanently remove it from Eclipse.`;
+      : `This custom instance has not been installed yet. Deleting it will permanently remove it from Night.`;
     $('#deleteInstanceConfirm').textContent=instance.installed?'Yes, delete this instance':'Yes, delete it';
   }else{
     $('#deleteInstanceTitle').textContent='Delete instance files?';
-    $('#deleteInstanceDescription').innerHTML=`This will remove the worlds, resource packs, mods, settings, and other downloaded files for <b>${escapeHtml(instance.name||instance.folder)}</b>. You can install this instance again later. Eclipse will keep its instance profile file.`;
+    $('#deleteInstanceDescription').innerHTML=`This will remove the worlds, resource packs, mods, settings, and other downloaded files for <b>${escapeHtml(instance.name||instance.folder)}</b>. You can install this instance again later. Night will keep its instance profile file.`;
     $('#deleteInstanceConfirm').textContent='Yes, I want to delete';
   }
   $('#deleteInstanceError').hidden=true;
@@ -1719,7 +2086,7 @@ function normalizeInstanceIcon(icon){
 function instanceMetaMarkup(instance){
   const loader=String(instance.loader||'Vanilla');
   const logo=loaderLogoAsset(loader);
-  return `<div class="meta instance-meta"><span>${escapeHtml(instance.version||'Unknown')}</span><span aria-hidden="true">·</span><span>${escapeHtml(loader)}</span>${logo?`<img class="fabric-loader-icon" src="../assets/${logo}" alt="" aria-hidden="true">`:''}${instance.group?`<span aria-hidden="true">·</span><span>${escapeHtml(instance.group)}</span>`:''}${instance.official?'<img class="instance-official-badge" src="../assets/official-badge451x451.png" alt="" aria-hidden="true" data-tooltip="By Eclipse">':''}</div>`;
+  return `<div class="meta instance-meta"><span>${escapeHtml(instance.version||'Unknown')}</span><span aria-hidden="true">·</span><span>${escapeHtml(loader)}</span>${logo?`<img class="fabric-loader-icon" src="../assets/${logo}" alt="" aria-hidden="true">`:''}${instance.group?`<span aria-hidden="true">·</span><span>${escapeHtml(instance.group)}</span>`:''}${instance.official?'<img class="instance-official-badge" src="../assets/official-badge451x451.png" alt="" aria-hidden="true" data-tooltip="By Night">':''}</div>`;
 }
 
 function updateCreateInstancePreview(){
@@ -1774,8 +2141,8 @@ function openCreateInstanceDialog(){
   $('#createInstanceSave').disabled=false;
   $('#createInstanceDialog').hidden=false;
   updatePerformanceOptionVisibility();
-  loadEclipseCustomizationOptions();
-  loadMinecraftVersionChoices().then(()=>Promise.all([loadPerformanceOptions(),loadUtilityOptions(),loadTLSkinOptions(),loadEclipseCustomizationOptions()]));
+  loadNightCustomizationOptions();
+  loadMinecraftVersionChoices().then(()=>Promise.all([loadPerformanceOptions(),loadUtilityOptions(),loadTLSkinOptions(),loadNightCustomizationOptions()]));
   $('#newInstanceName').focus();
 }
 
@@ -1783,7 +2150,7 @@ function selectedCreateLoader(){
   return String($('#newInstanceLoader [data-loader].active')?.dataset.loader||'vanilla').toLowerCase();
 }
 
-function typeEclipseCustomizationNotice(message,neutral=false){
+function typeNightCustomizationNotice(message,neutral=false){
   const status=$('#eclipseCustomizationNotice');
   clearInterval(eclipseCustomizationTypingTimer);
   eclipseCustomizationTypingTimer=null;
@@ -1799,15 +2166,15 @@ function typeEclipseCustomizationNotice(message,neutral=false){
   },35);
 }
 
-async function loadEclipseCustomizationOptions(){
+async function loadNightCustomizationOptions(){
   const loader=selectedCreateLoader();
   const version=$('#newInstanceVersion').value;
   const sequence=++eclipseCustomizationOptionSequence;
   if(loader==='vanilla'){
-    typeEclipseCustomizationNotice('Note: Eclipse isn’t customized for Vanilla.',true);
+    typeNightCustomizationNotice('Note: Night isn’t customized for Vanilla.',true);
     return;
   }
-  typeEclipseCustomizationNotice('');
+  typeNightCustomizationNotice('');
   if(!version)return;
   try{
     const options=await window.eclipse.instances.eclipseCustomizationOptions(version,loader);
@@ -1815,17 +2182,17 @@ async function loadEclipseCustomizationOptions(){
     const fancyMenu=options.find(option=>option.slug==='fancymenu');
     const craftPresence=options.find(option=>option.slug==='craftpresence');
     if(!fancyMenu?.available&&!craftPresence?.available){
-      typeEclipseCustomizationNotice('This version isn’t Eclipse Customized.');
+      typeNightCustomizationNotice('This version isn’t Night Customized.');
       return;
     }
     const unavailable=[];
     const loaderName=loader[0].toUpperCase()+loader.slice(1);
-    if(!fancyMenu?.available)unavailable.push(`Eclipse Menu isn’t available for ${version} ${loaderName}.`);
-    if(!craftPresence?.available)unavailable.push(`Eclipse Discord Rich Presence isn’t available for ${version} ${loaderName}.`);
-    typeEclipseCustomizationNotice(unavailable.join(' '));
+    if(!fancyMenu?.available)unavailable.push(`Night Menu isn’t available for ${version} ${loaderName}.`);
+    if(!craftPresence?.available)unavailable.push(`Night Discord Rich Presence isn’t available for ${version} ${loaderName}.`);
+    typeNightCustomizationNotice(unavailable.join(' '));
   }catch{
     if(sequence!==eclipseCustomizationOptionSequence||loader!==selectedCreateLoader()||version!==$('#newInstanceVersion').value)return;
-    typeEclipseCustomizationNotice('Could not verify Eclipse customization availability. It will be checked during installation.');
+    typeNightCustomizationNotice('Could not verify Night customization availability. It will be checked during installation.');
   }
 }
 
@@ -2848,7 +3215,7 @@ $('#newInstanceVersion').onchange=()=>{
   loadPerformanceOptions();
   loadUtilityOptions();
   loadTLSkinOptions();
-  loadEclipseCustomizationOptions();
+  loadNightCustomizationOptions();
 };
 $('#newInstanceName').oninput=()=>{
   clearInterval(createErrorTypingTimer);
@@ -2862,7 +3229,7 @@ $('#newInstanceLoader').onclick=event=>{
   if(!button)return;
   if(button.classList.contains('active'))return;
   eclipseCustomizationOptionSequence++;
-  typeEclipseCustomizationNotice('');
+  typeNightCustomizationNotice('');
   $$('#newInstanceLoader [data-loader]').forEach(option=>option.classList.toggle('active',option===button));
   $$('#newInstanceIcon [data-icon]').forEach(option=>option.classList.toggle('active',option.dataset.icon===''));
   updateCreateInstancePreview();
@@ -2881,7 +3248,7 @@ $('#newInstanceLoader').onclick=event=>{
   createErrorTypingTimer=null;
   $('#createInstanceError').hidden=true;
   $('#createInstanceError').classList.remove('typing-error');
-  loadMinecraftVersionChoices().then(()=>Promise.all([loadPerformanceOptions(),loadUtilityOptions(),loadTLSkinOptions(),loadEclipseCustomizationOptions()]));
+  loadMinecraftVersionChoices().then(()=>Promise.all([loadPerformanceOptions(),loadUtilityOptions(),loadTLSkinOptions(),loadNightCustomizationOptions()]));
 };
 $('#performanceModsToggle').onchange=()=>{
   performanceModsEnabledByDefault=$('#performanceModsToggle').checked;
@@ -2947,7 +3314,7 @@ $('#importModpackButton').onclick=async()=>{
   try{
     const folder=await window.eclipse.instances.chooseModpack();
     if(!folder)return;
-    $('#addEclipseThemeToggle').checked=true;
+    $('#addNightThemeToggle').checked=true;
     $('#importModpackDialog').hidden=false;
     const mode=await new Promise(resolve=>{
       const finish=value=>{$('#importModpackDialog').hidden=true;resolve(value);};
@@ -2960,7 +3327,7 @@ $('#importModpackButton').onclick=async()=>{
     closeCreateInstanceDialog();
     importStarted=true;
     showModpackImportProgress('Importing modpack…');
-    const imported=await window.eclipse.instances.importModpack(folder,mode,$('#addEclipseThemeToggle').checked);
+    const imported=await window.eclipse.instances.importModpack(folder,mode,$('#addNightThemeToggle').checked);
     if(!imported){finishModpackImportProgress('The import was cancelled.');return;}
     instances=await window.eclipse.instances.list();
     selectedInstanceFolder=imported.folder;
@@ -2977,7 +3344,7 @@ $('#importModpackButton').onclick=async()=>{
     setupModsPage();
     if(activeModsTab==='installed')refreshCurrentInstalledContent();
     finishModpackImportProgress();
-    const themeNotice=imported.eclipseThemeStatus==='unavailable'?' Eclipse Theme isn’t available for this modpack version or loader.':imported.eclipseThemeStatus==='already-present'?' FancyMenu is already included, so Eclipse Theme files were skipped.':'';
+    const themeNotice=imported.eclipseThemeStatus==='unavailable'?' Night Theme isn’t available for this modpack version or loader.':imported.eclipseThemeStatus==='already-present'?' FancyMenu is already included, so Night Theme files were skipped.':'';
     showInstanceNotice(`${imported.sourceRetained?'Your modpack has been imported, but the original file could not be removed.':'Your modpack has been imported!'}${themeNotice}`);
   }catch(error){
     if(importStarted)finishModpackImportProgress(error.message||'Unknown error.');
@@ -3058,6 +3425,7 @@ window.addEventListener('keydown',event=>{
   if(event.key==='Escape'&&!$('#deleteInstanceDialog').hidden)closeDeleteInstanceDialog();
   if(event.key==='Escape'&&!$('#deleteInstanceFinalDialog').hidden)closeDeleteInstanceDialog();
   if(event.key==='Escape'&&!$('#removeModDialog').hidden)closeRemoveModDialog();
+  if(event.key==='Escape'&&!$('#modUpdatesDialog').hidden)closeModUpdatesDialog();
   if(event.key==='Enter'&&!$('#renameInstanceDialog').hidden&&document.activeElement===$('#renameInstanceInput'))$('#renameInstanceSave').click();
 });
 

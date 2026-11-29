@@ -9,4 +9,4 @@ if (!fs.existsSync(compiler)) throw new Error(`Windows .NET Framework compiler w
 const result = spawnSync(compiler, ['/nologo', '/target:winexe', `/out:${output}`, '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', source], { stdio: 'inherit', windowsHide: true });
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status || 1);
-console.log('Built the standalone Eclipse update screen helper.');
+console.log('Built the standalone Night update screen helper.');

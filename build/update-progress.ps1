@@ -13,7 +13,7 @@ try {
   [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'Eclipse Launcher'
+$form.Text = 'Night Launcher'
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.ClientSize = New-Object System.Drawing.Size(820, 520)
@@ -54,7 +54,7 @@ $timer.Add_Tick({
     if (-not $parent) { $state.ParentExited = $true }
     return
   }
-  $running = Get-Process -Name 'Eclipse Launcher' -ErrorAction SilentlyContinue
+  $running = Get-Process -Name 'Night Launcher' -ErrorAction SilentlyContinue
   if ($running) {
     if (-not $state.RelaunchedAt) { $state.RelaunchedAt = Get-Date }
     elseif (((Get-Date) - $state.RelaunchedAt).TotalSeconds -ge 3) { $form.Close() }

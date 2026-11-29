@@ -1,5 +1,4 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, nativeImage } = require('electron');
-const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -13,6 +12,37 @@ const extractZip = require('extract-zip');
 const yauzl = require('yauzl');
 
 const isDev = !app.isPackaged;
+// Keep launcher data in one Night-branded folder and migrate the previous
+// Electron userData directory on first launch after this update.
+const appDataDirectory = app.getPath('appData');
+const nightUserDataDirectory = path.join(appDataDirectory, '.night-launcher');
+const legacyUserDataDirectory = path.join(appDataDirectory, 'eclipse-launcher');
+function mergeLegacyUserData(source, destination) {
+  fs.mkdirSync(destination, { recursive: true });
+  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+    const oldPath = path.join(source, entry.name);
+    const newPath = path.join(destination, entry.name);
+    try {
+      if (entry.isDirectory() && fs.existsSync(newPath) && fs.statSync(newPath).isDirectory()) mergeLegacyUserData(oldPath, newPath);
+      else if (!fs.existsSync(newPath)) fs.renameSync(oldPath, newPath);
+    } catch (error) { console.warn(`Could not migrate ${oldPath}:`, error); }
+  }
+  // Leave conflicting old files in place as a recovery copy; collisions are
+  // expected for Electron caches and must not switch the app back to legacy data.
+  try { fs.rmdirSync(source); } catch (error) { if (error.code !== 'ENOTEMPTY' && error.code !== 'EEXIST') throw error; }
+}
+app.setName('Night Launcher');
+app.setPath('userData', nightUserDataDirectory);
+app.setPath('sessionData', nightUserDataDirectory);
+if (!isDev) {
+  if (fs.existsSync(legacyUserDataDirectory)) {
+    try {
+      if (fs.existsSync(nightUserDataDirectory)) mergeLegacyUserData(legacyUserDataDirectory, nightUserDataDirectory);
+      else fs.renameSync(legacyUserDataDirectory, nightUserDataDirectory);
+    } catch (error) { console.warn('Could not fully migrate legacy launcher data:', error); }
+  }
+}
+const { autoUpdater } = require('electron-updater');
 // app.getAppPath() points at the project root in development and the packaged
 // app directory (often app.asar) after distribution. Never depend on cwd or a
 // developer machine's checkout path for app resources.
@@ -20,11 +50,10 @@ const appRoot = app.getAppPath();
 const sourceDirectory = path.join(appRoot, 'src');
 const assetsDirectory = path.join(appRoot, 'assets');
 const LAUNCHER_VERSION = app.getVersion();
-const LAUNCHER_USER_AGENT = `EclipseLauncher/${LAUNCHER_VERSION}`;
-const appIconPath = path.join(assetsDirectory, 'favicon.ico');
+const LAUNCHER_USER_AGENT = `NightLauncher/${LAUNCHER_VERSION}`;
+const appIconPath = path.join(assetsDirectory, 'icon.ico');
 if (process.platform === 'win32') app.setAppUserModelId('com.eclipse.launcher');
-// Keep development instances beside the project. Installed instances belong
-// in userData, which remains writable regardless of where the app is installed.
+// Use the same migrated, per-user instance folder in development and packaged builds.
 const instancesDir = isDev
   ? path.join(appRoot, 'instances')
   : path.join(app.getPath('userData'), 'instances');
@@ -245,8 +274,8 @@ function listDiagnosticLogs() {
       logs.push({ id, label, source, folder, size: stat.size, modified: stat.mtime.toISOString() });
     } catch {}
   };
-  add('launcher|current', 'Eclipse Launcher · Current log', launcherLogFile, 'launcher');
-  add('launcher|previous', 'Eclipse Launcher · Previous log', launcherLogBackupFile, 'launcher');
+  add('launcher|current', 'Night Launcher · Current log', launcherLogFile, 'launcher');
+  add('launcher|previous', 'Night Launcher · Previous log', launcherLogBackupFile, 'launcher');
   let entries = [];
   try { entries = fs.readdirSync(instancesDir, { withFileTypes: true }); } catch {}
   for (const entry of entries) {
@@ -427,7 +456,7 @@ function configureLauncherHandler(launcher, javaProbePath, instanceRoot, strictD
       handlerInstance = handler;
       if (typeof handler?.checkJava === 'function') {
         const checkJava = handler.checkJava.bind(handler);
-        // Installed runtimes are size-checked against Eclipse's ready manifest
+        // Installed runtimes are size-checked against Night's ready manifest
         // before launch. Avoid starting a second JVM just to run `-version`.
         handler.checkJava = skipJavaProbe
           ? async () => fs.existsSync(javaProbePath) ? { run: true } : { run: false, message: 'The bundled Java runtime is missing.' }
@@ -613,11 +642,9 @@ function collectStartupArchiveInputs(instanceRoot, javaPath, classpath) {
 }
 
 function getStartupArchivePath(instanceRoot, javaPath, launchArguments, runtimeVersion, loader) {
-  // Forge's JVM argument setup can run without a loaded base CDS archive;
-  // Java then rejects DynamicDumpSharedSpaces from ArchiveClassesAtExit.
-  // Leave Forge on the normal JVM startup path while retaining AppCDS for
-  // Vanilla and Fabric, where the archive is supported.
-  if (String(loader || '').toLowerCase() === 'forge') return null;
+  // Mod loaders can disable Java's base CDS archive; Java then rejects
+  // DynamicDumpSharedSpaces from ArchiveClassesAtExit. Keep AppCDS to Vanilla.
+  if (String(loader || '').toLowerCase() !== 'vanilla') return null;
   const classpathIndex = launchArguments.findIndex(argument => argument === '-cp' || argument === '-classpath' || argument === '--class-path');
   const classpath = classpathIndex >= 0 ? launchArguments[classpathIndex + 1] : '';
   if (typeof classpath !== 'string' || !classpath) return null;
@@ -746,11 +773,12 @@ const MODRINTH_MAX_JAR_SIZE = 100 * 1024 * 1024;
 const MODRINTH_MAX_ASSET_SIZE = 1024 * 1024 * 1024;
 const MODRINTH_REGISTRY_NAME = '.eclipse-modrinth.json';
 const modrinthAssetProjectCache = new Map();
+const modUpdateHashCache = new Map();
 const TL_SKIN_MOD_PAGE = 'https://www.9minecraft.net/tl-skin-and-cape-mod/';
 const FABRIC_API_PROJECT_ID = 'P7dR8mSH';
 const ECLIPSE_CUSTOMIZATION_MODS = [
-  { id: 'Wq5SjeWM', slug: 'fancymenu', name: 'Eclipse Menu' },
-  { id: 'DFqQfIBR', slug: 'craftpresence', name: 'Eclipse Discord Rich Presence' }
+  { id: 'Wq5SjeWM', slug: 'fancymenu', name: 'Night Menu' },
+  { id: 'DFqQfIBR', slug: 'craftpresence', name: 'Night Discord Rich Presence' }
 ];
 const ECLIPSE_CONFIG_ZIP_URL = 'https://github.com/thearmangaming1234-arch/StarEclipseLauncher/releases/download/config/config.zip';
 const ECLIPSE_ESSENTIALS_PACK_URL = 'https://github.com/thearmangaming1234-arch/StarEclipseLauncher/releases/download/Eclipse-Pack/ECLIPSE.Essentials.zip';
@@ -905,7 +933,7 @@ function writeModrinthRegistry(modsPath, registry) {
   const filePath = path.join(modsPath, MODRINTH_REGISTRY_NAME);
   try {
     const stat = fs.lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The Eclipse mod registry file is invalid.');
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The Night mod registry file is invalid.');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
@@ -931,6 +959,21 @@ function readZipEntryBuffer(zip, entry, maxBytes = 512 * 1024) {
       stream.once('end', () => resolve(Buffer.concat(chunks)));
     });
   });
+}
+
+function modIconDataUrl(buffer, fileName) {
+  if (!Buffer.isBuffer(buffer) || !/\.(png|jpe?g)$/i.test(fileName) || buffer.length > 5 * 1024 * 1024) return '';
+  try {
+    const image = nativeImage.createFromBuffer(buffer);
+    if (image.isEmpty()) return '';
+    const { width, height } = image.getSize();
+    if (!width || !height || width > 4096 || height > 4096 || width * height > 16 * 1024 * 1024) return '';
+    const scale = Math.min(1, 256 / Math.max(width, height));
+    const preview = scale < 1
+      ? image.resize({ width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)), quality: 'good' })
+      : image;
+    return `data:image/png;base64,${preview.toPNG().toString('base64')}`;
+  } catch { return ''; }
 }
 
 function readModJarMetadata(filePath) {
@@ -983,14 +1026,19 @@ function readModJarMetadata(filePath) {
           }
           let icon = '';
           if (typeof iconPath === 'string' && iconPath.length < 256 && !iconPath.startsWith('/') && !iconPath.split(/[\\/]/).includes('..')) {
-            const iconEntry = entries.find(entry => entry.fileName === iconPath.replaceAll('\\', '/'));
-            if (iconEntry && /\.(png|jpe?g)$/i.test(iconEntry.fileName)) {
+            const normalizedIconPath = iconPath.replaceAll('\\', '/').replace(/^\.\//, '');
+            let iconEntry = entries.find(entry => entry.fileName === normalizedIconPath);
+            // Some mods store icons under a resource folder but metadata refers only
+            // to the filename. Use a basename fallback only when it is unambiguous.
+            if (!iconEntry) {
+              const matches = entries.filter(entry => entry.fileName.split('/').at(-1) === normalizedIconPath.split('/').at(-1));
+              if (matches.length === 1) iconEntry = matches[0];
+            }
+            if (iconEntry && iconEntry.uncompressedSize <= 5 * 1024 * 1024 && /\.(png|jpe?g)$/i.test(iconEntry.fileName)) {
               try {
-                // Mod icons are decorative; keep the IPC response small even when a pack
-                // contains oversized artwork for every bundled mod.
-                const image = await readZipEntryBuffer(zip, iconEntry, 32 * 1024);
-                const type = /\.jpe?g$/i.test(iconEntry.fileName) ? 'image/jpeg' : 'image/png';
-                icon = `data:${type};base64,${image.toString('base64')}`;
+                // Shrink artwork before IPC so larger source icons remain usable
+                // without adding large payloads or repeated UI decoding work.
+                icon = modIconDataUrl(await readZipEntryBuffer(zip, iconEntry, 5 * 1024 * 1024), iconEntry.fileName);
               } catch { /* Keep the mod details and use the initials fallback. */ }
             }
           }
@@ -1043,10 +1091,10 @@ async function listInstanceMods(folder, allowDuringInstall = false) {
         baseName,
         id: String(embedded.id || managed.modId || '').slice(0, 160),
         name: String(embedded.name || managed.name || baseName.replace(/\.jar$/i, '').replace(/[-_]+/g, ' ')).slice(0, 160),
-        version: String(embedded.version || managed.version || '').slice(0, 100),
+        version: String(managed.version || embedded.version || '').slice(0, 100),
         modifiedAt: Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0,
         description: String(embedded.description || managed.description || 'No description is available for this mod.').slice(0, 800),
-        icon: icon.length <= 100_000 ? icon : '',
+        icon: icon.length <= 400_000 ? icon : '',
         builtIn: builtIns.has(baseName) || protectedBuiltIns.has(baseName),
         protectedBuiltIn: protectedBuiltIns.has(baseName),
         enabled: fileName.toLowerCase().endsWith('.jar'),
@@ -1093,7 +1141,7 @@ async function setInstanceModEnabled(folder, fileName, enabled) {
   const context = getInstanceModContext(folder, true, true);
   const expectedSuffix = enabled ? '.jar.disabled' : '.jar';
   if (typeof fileName !== 'string' || path.basename(fileName) !== fileName || !fileName.toLowerCase().endsWith(expectedSuffix)) throw new Error('That mod file could not be found.');
-  if (Array.isArray(context.metadata.eclipseCustomizationBuiltInMods) && context.metadata.eclipseCustomizationBuiltInMods.includes(baseJarName(fileName))) throw new Error('Eclipse customization mods cannot be disabled.');
+  if (Array.isArray(context.metadata.eclipseCustomizationBuiltInMods) && context.metadata.eclipseCustomizationBuiltInMods.includes(baseJarName(fileName))) throw new Error('Night customization mods cannot be disabled.');
   const source = path.resolve(context.modsPath, fileName);
   if (path.dirname(source) !== path.resolve(context.modsPath)) throw new Error('That mod file path is invalid.');
   const stat = fs.lstatSync(source);
@@ -1111,7 +1159,7 @@ async function removeInstanceMod(folder, fileName) {
   // archive metadata scan that are needed when refreshing the inventory.
   const context = getInstanceModContext(folder, true, true);
   if (typeof fileName !== 'string' || path.basename(fileName) !== fileName || !/\.jar(?:\.disabled)?$/i.test(fileName)) throw new Error('That mod file could not be found.');
-  if (Array.isArray(context.metadata.eclipseCustomizationBuiltInMods) && context.metadata.eclipseCustomizationBuiltInMods.includes(baseJarName(fileName))) throw new Error('Eclipse customization mods cannot be removed.');
+  if (Array.isArray(context.metadata.eclipseCustomizationBuiltInMods) && context.metadata.eclipseCustomizationBuiltInMods.includes(baseJarName(fileName))) throw new Error('Night customization mods cannot be removed.');
   const target = path.resolve(context.modsPath, fileName);
   if (path.dirname(target) !== path.resolve(context.modsPath)) throw new Error('That mod file path is invalid.');
   const stat = fs.lstatSync(target);
@@ -1356,11 +1404,191 @@ async function listInstanceAssets(folder, assetType) {
           icon: localMetadata.icon || secureModrinthIcon(managed.icon || modrinthProject?.icon_url || ''),
           builtIn: builtInResourcePacks.has(entry.name),
           size: stat.isFile() ? stat.size : 0,
+          modifiedAt: stat.mtimeMs,
           isDirectory: stat.isDirectory()
         };
       } catch { return null; }
     })).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
   return { folder, assetType: selectedType, installed: true, assets };
+}
+
+async function checkInstanceAssetUpdates(folder, assetType) {
+  const selectedType = modrinthAssetType(assetType);
+  const context = getInstanceModContext(folder, true);
+  const gameVersion = String(context.metadata.version || context.release.version || '');
+  const assetDirectory = getInstanceAssetDirectory(context, selectedType);
+  if (!assetDirectory) return { folder, assetType: selectedType, updates: [] };
+  const builtIn = selectedType === 'resourcepack' && Array.isArray(context.metadata.eclipseBuiltInResourcePacks)
+    ? new Set(context.metadata.eclipseBuiltInResourcePacks)
+    : new Set();
+  const files = fs.readdirSync(assetDirectory, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.zip') && !builtIn.has(entry.name))
+    .map(entry => entry.name);
+  const hashedFiles = (await mapConcurrent(files, 3, async fileName => {
+    try {
+      const filePath = path.join(assetDirectory, fileName);
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MODRINTH_MAX_ASSET_SIZE) return null;
+      return { fileName, hash: await hashModFile(filePath, stat) };
+    } catch { return null; }
+  })).filter(Boolean);
+  if (!hashedFiles.length) return { folder, assetType: selectedType, updates: [] };
+
+  const hashChunks = chunksOf(hashedFiles, 100);
+  const currentMaps = await Promise.all(hashChunks.map(chunk => modrinthPostJson(`${MODRINTH_API}/version_files`, { hashes: chunk.map(file => file.hash), algorithm: 'sha1' })));
+  const currentByHash = Object.assign({}, ...currentMaps);
+  const projectIds = [...new Set(hashedFiles.map(file => currentByHash[file.hash]?.project_id).filter(Boolean))];
+  if (!projectIds.length) return { folder, assetType: selectedType, updates: [] };
+  const projectResults = await Promise.all(chunksOf(projectIds, 100).map(ids => modrinthJson(`${MODRINTH_API}/projects?ids=${encodeURIComponent(JSON.stringify(ids))}`)));
+  const expectedProjectType = selectedType === 'resourcepack' ? 'resourcepack' : 'shader';
+  const projectMap = new Map(projectResults.flat().filter(project => project?.project_type === expectedProjectType).map(project => [project.id, project]));
+  const groups = new Map();
+  for (const file of hashedFiles) {
+    const current = currentByHash[file.hash];
+    if (!current?.project_id || !current.id || !projectMap.has(current.project_id)) continue;
+    const channel = ['release', 'beta', 'alpha'].includes(current.version_type) ? current.version_type : 'release';
+    const currentLoaders = selectedType === 'resourcepack' ? ['minecraft'] : (Array.isArray(current.loaders) ? current.loaders : []).filter(loader => /^[a-z0-9_-]{1,32}$/i.test(loader));
+    if (!currentLoaders.length) continue;
+    const key = `${channel}|${currentLoaders.join(',')}`;
+    if (!groups.has(key)) groups.set(key, { channel, loaders: currentLoaders, files: [] });
+    groups.get(key).files.push(file);
+  }
+  const latestByHash = {};
+  await Promise.all([...groups.values()].map(async group => {
+    const versionMaps = await Promise.all(chunksOf(group.files, 100).map(chunk => modrinthPostJson(`${MODRINTH_API}/version_files/update`, {
+      hashes: chunk.map(file => file.hash), algorithm: 'sha1', loaders: group.loaders, game_versions: [gameVersion], version_types: [group.channel]
+    })));
+    for (const map of versionMaps) Object.assign(latestByHash, map);
+  }));
+
+  const candidates = [];
+  for (const file of hashedFiles) {
+    const current = currentByHash[file.hash];
+    const latest = latestByHash[file.hash];
+    if (!current?.project_id || !latest?.id || current.project_id !== latest.project_id || current.id === latest.id || !projectMap.has(current.project_id)) continue;
+    if (!latest.game_versions?.includes(gameVersion)) continue;
+    const currentLoaders = selectedType === 'resourcepack' ? ['minecraft'] : (current.loaders || []);
+    if (!latest.loaders?.some(loader => currentLoaders.includes(loader))) continue;
+    const published = Date.parse(current.date_published || '');
+    const latestPublished = Date.parse(latest.date_published || '');
+    if (!Number.isFinite(published) || !Number.isFinite(latestPublished) || latestPublished <= published) continue;
+    let downloadFile;
+    try { downloadFile = chooseModrinthAssetZip(latest); } catch { continue; }
+    const project = projectMap.get(current.project_id);
+    candidates.push({
+      fileName: file.fileName,
+      hash: file.hash,
+      projectId: current.project_id,
+      currentVersionId: current.id,
+      currentVersion: String(current.version_number || ''),
+      versionId: latest.id,
+      version: String(latest.version_number || ''),
+      datePublished: latest.date_published,
+      name: String(project.title || project.slug || file.fileName.replace(/\.zip$/i, '')).slice(0, 160),
+      icon: secureModrinthIcon(project.icon_url || ''),
+      fileNameForDownload: downloadFile.filename,
+      size: Number(downloadFile.size) || 0,
+      changelog: String(latest.changelog || '').slice(0, 5000)
+    });
+  }
+  const projectCounts = new Map();
+  for (const candidate of candidates) projectCounts.set(candidate.projectId, (projectCounts.get(candidate.projectId) || 0) + 1);
+  return { folder, assetType: selectedType, updates: candidates.filter(candidate => projectCounts.get(candidate.projectId) === 1) };
+}
+
+async function updateInstanceAssets(folder, assetType, requestedUpdates) {
+  const selectedType = modrinthAssetType(assetType);
+  if (!Array.isArray(requestedUpdates) || !requestedUpdates.length || requestedUpdates.length > 500) throw new Error('Choose one or more available asset updates.');
+  const fileNames = requestedUpdates.map(item => item?.fileName);
+  if (fileNames.some(name => typeof name !== 'string') || new Set(fileNames).size !== fileNames.length) throw new Error('The selected update list contains duplicate or invalid files. Refresh and try again.');
+  assertModFolderIdle(folder);
+  const context = getInstanceModContext(folder, true, true);
+  const assetDirectory = getInstanceAssetDirectory(context, selectedType);
+  if (!assetDirectory) throw new Error('That asset folder is missing.');
+  const builtIn = selectedType === 'resourcepack' && Array.isArray(context.metadata.eclipseBuiltInResourcePacks)
+    ? new Set(context.metadata.eclipseBuiltInResourcePacks)
+    : new Set();
+  activeModInstalls.add(folder);
+  let staging = '';
+  const replaced = [];
+  const originalRegistry = readModrinthAssetRegistry(assetDirectory);
+  try {
+    staging = fs.mkdtempSync(path.join(assetDirectory, '.night-asset-updates-'));
+    const currentRecords = await mapConcurrent(requestedUpdates, 3, async (request, index) => {
+      if (!request || typeof request.fileName !== 'string' || path.basename(request.fileName) !== request.fileName ||
+          !request.fileName.toLowerCase().endsWith('.zip') || builtIn.has(request.fileName) ||
+          !/^[a-f0-9]{40}$/i.test(request.hash) || !/^[A-Za-z0-9_-]{1,64}$/.test(String(request.versionId || '')) ||
+          !/^[A-Za-z0-9_-]{1,64}$/.test(String(request.projectId || '')) || !/^[A-Za-z0-9_-]{1,64}$/.test(String(request.currentVersionId || ''))) {
+        throw new Error('One of the selected asset updates is invalid. Refresh the list and try again.');
+      }
+      const source = path.resolve(assetDirectory, request.fileName);
+      if (path.dirname(source) !== path.resolve(assetDirectory)) throw new Error('A selected asset path is invalid.');
+      const stat = fs.lstatSync(source);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MODRINTH_MAX_ASSET_SIZE) throw new Error(`${request.fileName} is not a valid ZIP asset.`);
+      const hash = await hashModFile(source, stat, false);
+      if (hash !== request.hash.toLowerCase()) throw new Error(`${request.fileName} changed after the update list was checked. Refresh and try again.`);
+      return { request, source, index, hash };
+    });
+    const currentMaps = await Promise.all(chunksOf(currentRecords, 100).map(chunk => modrinthPostJson(`${MODRINTH_API}/version_files`, { hashes: chunk.map(item => item.hash), algorithm: 'sha1' })));
+    const currentMap = Object.assign({}, ...currentMaps);
+    const updates = await mapConcurrent(currentRecords, 3, async record => {
+      const { request, index } = record;
+      const current = currentMap[record.hash];
+      if (!current || current.id !== request.currentVersionId || current.project_id !== request.projectId) throw new Error(`${request.fileName} no longer matches the version we checked. Refresh and try again.`);
+      const project = await modrinthJson(`${MODRINTH_API}/project/${encodeURIComponent(request.projectId)}`);
+      const expectedType = selectedType === 'resourcepack' ? 'resourcepack' : 'shader';
+      if (project.project_type !== expectedType) throw new Error(`${request.fileName} is not a ${expectedType} project.`);
+      const candidate = await modrinthJson(`${MODRINTH_API}/version/${encodeURIComponent(request.versionId)}`);
+      const gameVersion = String(context.metadata.version || context.release.version || '');
+      const currentLoaders = selectedType === 'resourcepack' ? ['minecraft'] : (current.loaders || []);
+      const currentPublished = Date.parse(current.date_published || '');
+      const candidatePublished = Date.parse(candidate.date_published || '');
+      if (candidate.project_id !== current.project_id || !candidate.game_versions?.includes(gameVersion) ||
+          !candidate.loaders?.some(loader => currentLoaders.includes(loader)) ||
+          !Number.isFinite(currentPublished) || !Number.isFinite(candidatePublished) || candidatePublished <= currentPublished) {
+        throw new Error(`The selected update for ${request.fileName} is no longer compatible. Refresh the update list.`);
+      }
+      const downloadFile = chooseModrinthAssetZip(candidate);
+      const stagedPath = path.join(staging, `${index}.zip`);
+      await downloadModrinthAssetZip(downloadFile, stagedPath);
+      return { ...record, candidate, project, stagedPath };
+    });
+    const registry = { ...originalRegistry };
+    for (const item of updates) {
+      const currentStat = fs.lstatSync(item.source);
+      if (!currentStat.isFile() || currentStat.isSymbolicLink() || await hashModFile(item.source, currentStat, false) !== item.request.hash.toLowerCase()) {
+        throw new Error(`${item.request.fileName} changed while its update was downloading. Refresh and try again.`);
+      }
+      const backup = path.join(staging, `original-${item.index}.zip`);
+      fs.renameSync(item.source, backup);
+      try { fs.renameSync(item.stagedPath, item.source); }
+      catch (error) { fs.renameSync(backup, item.source); throw error; }
+      replaced.push({ source: item.source, backup });
+      const previous = registry[item.request.fileName] || {};
+      registry[item.request.fileName] = {
+        ...previous,
+        projectId: item.request.projectId,
+        slug: String(item.project.slug || previous.slug || ''),
+        name: String(item.project.title || previous.name || item.request.fileName.replace(/\.zip$/i, '')),
+        description: String(item.project.description || previous.description || '').slice(0, 1200),
+        icon: secureModrinthIcon(item.project.icon_url || previous.icon || ''),
+        version: String(item.candidate.version_number || ''),
+        versionId: String(item.candidate.id || '')
+      };
+    }
+    writeModrinthAssetRegistry(assetDirectory, registry);
+    return { folder, assetType: selectedType, updated: updates.map(item => ({ fileName: item.request.fileName, version: String(item.candidate.version_number || '') })) };
+  } catch (error) {
+    for (const item of [...replaced].reverse()) {
+      try { fs.rmSync(item.source, { force: true }); fs.renameSync(item.backup, item.source); } catch {}
+    }
+    try { writeModrinthAssetRegistry(assetDirectory, originalRegistry); } catch {}
+    throw error;
+  } finally {
+    activeModInstalls.delete(folder);
+    if (staging) fs.rmSync(staging, { recursive: true, force: true });
+    modUpdateHashCache.clear();
+  }
 }
 
 async function removeInstanceAsset(folder, fileName, assetType) {
@@ -1371,7 +1599,7 @@ async function removeInstanceAsset(folder, fileName, assetType) {
   if (!assetDirectory) throw new Error('That asset folder is missing.');
   if (typeof fileName !== 'string' || !fileName || path.basename(fileName) !== fileName) throw new Error('That asset file could not be found.');
   if (selectedType === 'resourcepack' && (Array.isArray(context.metadata.eclipseBuiltInResourcePacks) && context.metadata.eclipseBuiltInResourcePacks.includes(fileName))) {
-    throw new Error('Eclipse built-in resource packs cannot be removed.');
+    throw new Error('Night built-in resource packs cannot be removed.');
   }
   const target = path.resolve(assetDirectory, fileName);
   if (path.dirname(target) !== path.resolve(assetDirectory)) throw new Error('That asset file path is invalid.');
@@ -1398,6 +1626,240 @@ async function modrinthJson(url) {
     if (!response.ok) throw new Error(body.description || body.error || `Modrinth returned HTTP ${response.status}.`);
     return body;
   } finally { clearTimeout(timeout); }
+}
+
+async function modrinthPostJson(url, payload) {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.modrinth.com') throw new Error('The Modrinth API URL was invalid.');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(parsed, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': MODRINTH_USER_AGENT },
+      body: JSON.stringify(payload)
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.description || body.error || `Modrinth returned HTTP ${response.status}.`);
+    return body;
+  } finally { clearTimeout(timeout); }
+}
+
+async function hashModFile(filePath, stat, useCache = true) {
+  const cacheKey = `${filePath}\0${stat.size}\0${stat.mtimeMs}`;
+  const cached = useCache ? modUpdateHashCache.get(cacheKey) : '';
+  if (cached) return cached;
+  const hash = crypto.createHash('sha1');
+  await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.once('error', reject);
+    stream.once('end', resolve);
+  });
+  const value = hash.digest('hex');
+  if (useCache) modUpdateHashCache.set(cacheKey, value);
+  if (modUpdateHashCache.size > 1500) {
+    const oldest = modUpdateHashCache.keys().next().value;
+    if (oldest) modUpdateHashCache.delete(oldest);
+  }
+  return value;
+}
+
+async function getModrinthModUpdates(folder) {
+  const context = getInstanceModContext(folder, true);
+  const loader = String(context.metadata.loader || 'Fabric').toLowerCase();
+  if (loader === 'vanilla') return { folder, updates: [] };
+  const gameVersion = String(context.metadata.version || context.release.version || '');
+  const fileNames = listJarFiles(context.modsPath);
+  const localFiles = await mapConcurrent(fileNames, 4, async fileName => {
+    try {
+      const filePath = path.join(context.modsPath, fileName);
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MODRINTH_MAX_JAR_SIZE) return null;
+      return { fileName, hash: await hashModFile(filePath, stat) };
+    } catch { return null; }
+  });
+  const hashedFiles = localFiles.filter(Boolean);
+  if (!hashedFiles.length) return { folder, updates: [] };
+
+  // Resolve exact file hashes first. This both adopts confidently matched
+  // manually-added JARs and gives each update request its verified base version.
+  const currentByHash = {};
+  const latestByHash = {};
+  const chunks = [];
+  for (let index = 0; index < hashedFiles.length; index += 100) chunks.push(hashedFiles.slice(index, index + 100));
+  const currentMaps = await Promise.all(chunks.map(chunk => modrinthPostJson(`${MODRINTH_API}/version_files`, { hashes: chunk.map(file => file.hash), algorithm: 'sha1' })));
+  for (const map of currentMaps) Object.assign(currentByHash, map);
+  const groups = new Map();
+  for (const file of hashedFiles) {
+    const version = currentByHash[file.hash];
+    if (!version?.project_id || !version?.id) continue;
+    const channel = ['release', 'beta', 'alpha'].includes(version.version_type) ? version.version_type : 'release';
+    if (!groups.has(channel)) groups.set(channel, []);
+    groups.get(channel).push(file);
+  }
+  await Promise.all([...groups].map(async ([channel, files]) => {
+    const versionMaps = await Promise.all(chunksOf(files, 100).map(chunk => modrinthPostJson(`${MODRINTH_API}/version_files/update`, {
+      hashes: chunk.map(file => file.hash), algorithm: 'sha1', loaders: [loader], game_versions: [gameVersion], version_types: [channel]
+    })));
+    for (const map of versionMaps) Object.assign(latestByHash, map);
+  }));
+
+  const updateCandidates = [];
+  for (const file of hashedFiles) {
+    const current = currentByHash[file.hash];
+    const latest = latestByHash[file.hash];
+    if (!current?.project_id || !latest?.id || latest.project_id !== current.project_id || latest.id === current.id) continue;
+    if (!latest.loaders?.includes(loader) || !latest.game_versions?.includes(gameVersion)) continue;
+    const currentPublished = Date.parse(current.date_published || '');
+    const latestPublished = Date.parse(latest.date_published || '');
+    if (!Number.isFinite(currentPublished) || !Number.isFinite(latestPublished) || latestPublished <= currentPublished) continue;
+    let latestFile;
+    try { latestFile = chooseModrinthJar(latest); } catch { continue; }
+    updateCandidates.push({
+      fileName: file.fileName,
+      hash: file.hash,
+      projectId: current.project_id,
+      currentVersionId: current.id,
+      currentVersion: String(current.version_number || ''),
+      versionId: latest.id,
+      version: String(latest.version_number || ''),
+      datePublished: latest.date_published,
+      file: latestFile,
+      dependencies: Array.isArray(latest.dependencies) ? latest.dependencies : [],
+      changelog: String(latest.changelog || '').slice(0, 5000)
+    });
+  }
+  const candidateCounts = new Map();
+  for (const item of updateCandidates) candidateCounts.set(item.projectId, (candidateCounts.get(item.projectId) || 0) + 1);
+  const uniqueCandidates = updateCandidates.filter(item => candidateCounts.get(item.projectId) === 1);
+  if (!uniqueCandidates.length) return { folder, updates: [] };
+
+  // Don’t offer an update if it would require a specific mod version that is
+  // neither installed already nor included in this reviewed update batch.
+  const installedVersionIds = new Set(Object.values(currentByHash).map(version => version?.id).filter(Boolean));
+  const installedProjects = new Set(Object.values(currentByHash).map(version => version?.project_id).filter(Boolean));
+  const offeredVersionIds = new Set(uniqueCandidates.map(item => item.versionId));
+  const offeredProjects = new Set(uniqueCandidates.map(item => item.projectId));
+  const safeCandidates = uniqueCandidates.filter(item => (item.dependencies || [])
+    .filter(dependency => dependency.dependency_type === 'required')
+    .every(dependency => dependency.version_id
+      ? installedVersionIds.has(dependency.version_id) || offeredVersionIds.has(dependency.version_id)
+      : dependency.project_id && (installedProjects.has(dependency.project_id) || offeredProjects.has(dependency.project_id))));
+  const blockedCount = uniqueCandidates.length - safeCandidates.length;
+  if (!safeCandidates.length) return { folder, updates: [], blockedCount };
+
+  const projectIds = [...new Set(safeCandidates.map(item => item.projectId))];
+  const projectBatches = await Promise.all(chunksOf(projectIds, 100).map(ids => modrinthJson(`${MODRINTH_API}/projects?ids=${encodeURIComponent(JSON.stringify(ids))}`)));
+  const projectMap = new Map(projectBatches.flatMap(projects => (Array.isArray(projects) ? projects : []).map(project => [project.id, project])));
+  return {
+    folder,
+    blockedCount,
+    updates: safeCandidates.map(item => {
+      const project = projectMap.get(item.projectId) || {};
+      return {
+        fileName: item.fileName,
+        hash: item.hash,
+        projectId: item.projectId,
+        currentVersionId: item.currentVersionId,
+        currentVersion: item.currentVersion,
+        versionId: item.versionId,
+        version: item.version,
+        datePublished: item.datePublished,
+        name: String(project.title || project.slug || item.fileName.replace(/\.jar(?:\.disabled)?$/i, '')).slice(0, 160),
+        icon: secureModrinthIcon(project.icon_url || ''),
+        fileNameForDownload: item.file.filename,
+        size: Number(item.file.size) || 0,
+        changelog: item.changelog
+      };
+    })
+  };
+}
+
+function chunksOf(items, size) {
+  const chunks = [];
+  for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
+  return chunks;
+}
+
+async function updateModrinthMods(folder, requestedUpdates) {
+  if (!Array.isArray(requestedUpdates) || !requestedUpdates.length || requestedUpdates.length > 500) throw new Error('Choose one or more available mod updates.');
+  const requestedFiles = requestedUpdates.map(item => item?.fileName);
+  if (requestedFiles.some(fileName => typeof fileName !== 'string') || new Set(requestedFiles).size !== requestedFiles.length) throw new Error('The selected update list contains duplicate or invalid mod files. Refresh and try again.');
+  assertModFolderIdle(folder);
+  const context = getInstanceModContext(folder, true, true);
+  activeModInstalls.add(folder);
+  let staging = '';
+  const replaced = [];
+  const originalRegistry = readModrinthRegistry(context.modsPath);
+  try {
+    staging = fs.mkdtempSync(path.join(context.modsPath, '.eclipse-mod-updates-'));
+    const files = listJarFiles(context.modsPath);
+    const currentRecords = await mapConcurrent(requestedUpdates, 3, async (request, index) => {
+      if (!request || typeof request.fileName !== 'string' || path.basename(request.fileName) !== request.fileName ||
+          !/\.jar(?:\.disabled)?$/i.test(request.fileName) || !/^[a-f0-9]{40}$/i.test(request.hash) ||
+          !/^[A-Za-z0-9_-]{1,64}$/.test(String(request.versionId || '')) ||
+          !/^[A-Za-z0-9_-]{1,64}$/.test(String(request.projectId || '')) ||
+          !/^[A-Za-z0-9_-]{1,64}$/.test(String(request.currentVersionId || ''))) throw new Error('One of the selected mod updates is invalid. Refresh the list and try again.');
+      if (!files.includes(request.fileName)) throw new Error(`${request.fileName} changed after the update list was checked. Refresh and try again.`);
+      const source = path.resolve(context.modsPath, request.fileName);
+      if (path.dirname(source) !== path.resolve(context.modsPath)) throw new Error('A selected mod path is invalid.');
+      const stat = fs.lstatSync(source);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MODRINTH_MAX_JAR_SIZE) throw new Error(`${request.fileName} is not a valid mod file.`);
+      const hash = await hashModFile(source, stat, false);
+      if (hash !== request.hash.toLowerCase()) throw new Error(`${request.fileName} changed after the update list was checked. Refresh and try again.`);
+      return { request, source, index, hash };
+    });
+    const currentMaps = await Promise.all(chunksOf(currentRecords, 100).map(chunk => modrinthPostJson(`${MODRINTH_API}/version_files`, { hashes: chunk.map(item => item.hash), algorithm: 'sha1' })));
+    const currentMap = Object.assign({}, ...currentMaps);
+    const downloaded = await mapConcurrent(currentRecords, 3, async record => {
+      const { request, index } = record;
+      const current = currentMap[record.hash];
+      if (!current || current.id !== request.currentVersionId || current.project_id !== request.projectId) throw new Error(`${request.fileName} no longer matches the Modrinth version we checked. Refresh and try again.`);
+      const candidate = await modrinthJson(`${MODRINTH_API}/version/${encodeURIComponent(request.versionId)}`);
+      const loader = String(context.metadata.loader || 'Fabric').toLowerCase();
+      const gameVersion = String(context.metadata.version || context.release.version || '');
+      if (candidate.project_id !== current.project_id || !candidate.loaders?.includes(loader) || !candidate.game_versions?.includes(gameVersion) ||
+          !Number.isFinite(Date.parse(candidate.date_published || '')) || Date.parse(candidate.date_published) <= Date.parse(current.date_published || '')) {
+        throw new Error(`The selected update for ${request.fileName} is no longer compatible. Refresh the update list.`);
+      }
+      const downloadFile = chooseModrinthJar(candidate);
+      const stagedPath = path.join(staging, `${index}.jar`);
+      await downloadModrinthJar(downloadFile, stagedPath);
+      return { ...record, candidate, downloadFile, stagedPath };
+    });
+
+    const registry = { ...originalRegistry };
+    for (const item of downloaded) {
+      const backup = path.join(staging, `original-${item.index}.jar`);
+      fs.renameSync(item.source, backup);
+      try { fs.renameSync(item.stagedPath, item.source); }
+      catch (error) { fs.renameSync(backup, item.source); throw error; }
+      replaced.push({ source: item.source, backup, fileName: baseJarName(item.request.fileName), candidate: item.candidate, projectId: item.request.projectId });
+      const key = baseJarName(item.request.fileName);
+      const previous = registry[key] || {};
+      registry[key] = {
+        ...previous,
+        projectId: item.request.projectId,
+        name: previous.name || item.candidate.name || key.replace(/\.jar$/i, ''),
+        version: String(item.candidate.version_number || ''),
+        versionId: String(item.candidate.id || '')
+      };
+    }
+    writeModrinthRegistry(context.modsPath, registry);
+    return { folder, updated: replaced.map(item => ({ fileName: item.fileName, version: String(item.candidate.version_number || '') })) };
+  } catch (error) {
+    for (const item of [...replaced].reverse()) {
+      try { fs.rmSync(item.source, { force: true }); fs.renameSync(item.backup, item.source); } catch {}
+    }
+    try { writeModrinthRegistry(context.modsPath, originalRegistry); } catch {}
+    throw error;
+  } finally {
+    activeModInstalls.delete(folder);
+    if (staging) fs.rmSync(staging, { recursive: true, force: true });
+    modUpdateHashCache.clear();
+  }
 }
 
 async function searchModrinthMods(query, folder, options = {}) {
@@ -1487,7 +1949,7 @@ async function findCompatibleModrinthVersionWithDependencies(projectId, context,
       dependencyId = dependencyVersion.project_id || '';
     }
     if (!dependencyId) {
-      const error = new Error(`${projectName} has a required dependency that Eclipse cannot identify.`);
+      const error = new Error(`${projectName} has a required dependency that Night cannot identify.`);
       error.code = 'MODRINTH_INCOMPATIBLE';
       throw error;
     }
@@ -1687,12 +2149,12 @@ async function downloadTLSkinMod(event, folder, instancePath, version, loader) {
       }
       const maxBytes = 25 * 1024 * 1024;
       const contentLength = Number(response.headers.get('content-length')) || 0;
-      if (contentLength > maxBytes) throw new Error('The file is larger than Eclipse allows.');
+      if (contentLength > maxBytes) throw new Error('The file is larger tha Night allows.');
       const chunks = [];
       let received = 0;
       for await (const chunk of Readable.fromWeb(response.body)) {
         received += chunk.length;
-        if (received > maxBytes) throw new Error('The file is larger than Eclipse allows.');
+        if (received > maxBytes) throw new Error('The file is larger tha Night allows.');
         chunks.push(chunk);
       }
       const candidate = Buffer.concat(chunks);
@@ -1781,7 +2243,7 @@ async function getUtilityModOptions(version, loader) {
   }));
 }
 
-async function getEclipseCustomizationOptions(version, loader) {
+async function getNightCustomizationOptions(version, loader) {
   if (typeof version !== 'string' || !/^\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error('Choose a valid Minecraft version first.');
   const selectedLoader = String(loader || '').toLowerCase();
   if (!['fabric', 'forge'].includes(selectedLoader)) return [];
@@ -1836,12 +2298,12 @@ async function downloadOptiFine(event, folder, instancePath, version, forgeBuild
   if (finalUrl.protocol !== 'https:' || finalUrl.hostname !== 'optifine.net') throw new Error('OptiFine redirected to an unexpected website.');
   const maxBytes = 100 * 1024 * 1024;
   const contentLength = Number(response.headers.get('content-length')) || 0;
-  if (contentLength > maxBytes) throw new Error('The OptiFine file is larger than Eclipse allows.');
+  if (contentLength > maxBytes) throw new Error('The OptiFine file is larger tha Night allows.');
   const chunks = [];
   let received = 0;
   for await (const chunk of Readable.fromWeb(response.body)) {
     received += chunk.length;
-    if (received > maxBytes) throw new Error('The OptiFine file is larger than Eclipse allows.');
+    if (received > maxBytes) throw new Error('The OptiFine file is larger tha Night allows.');
     chunks.push(chunk);
     const percent = contentLength ? Math.round(92 + received / contentLength * 7) : null;
     sendInstallProgress(event, folder, { phase: 'performance-mods', status: 'Downloading OptiFine from optifine.net', percent });
@@ -1875,14 +2337,14 @@ async function downloadModrinthJar(file, destination, report) {
     const finalUrl = new URL(response.url);
     if (finalUrl.protocol !== 'https:' || !(finalUrl.hostname === 'modrinth.com' || finalUrl.hostname.endsWith('.modrinth.com'))) throw new Error('Modrinth redirected to an unsafe download URL.');
     const contentLength = Number(response.headers.get('content-length'));
-    if (contentLength > maxBytes) throw new Error('This mod file is larger than Eclipse allows.');
+    if (contentLength > maxBytes) throw new Error('This mod file is larger tha Night allows.');
     let received = 0;
     const algorithm = file.hashes.sha512 ? 'sha512' : 'sha1';
     const hash = crypto.createHash(algorithm);
     const meter = new (require('stream').Transform)({
       transform(chunk, encoding, callback) {
         received += chunk.length;
-        if (received > maxBytes) return callback(new Error('This mod file is larger than Eclipse allows.'));
+        if (received > maxBytes) return callback(new Error('This mod file is larger tha Night allows.'));
         hash.update(chunk);
         report?.(received, Number(file.size) || contentLength || 0);
         callback(null, chunk);
@@ -1905,7 +2367,7 @@ function chooseModrinthAssetZip(version) {
   if (!file || !file.url || !file.hashes || (!file.hashes.sha512 && !file.hashes.sha1)) throw new Error('Modrinth did not provide a verifiable ZIP file for this asset.');
   const url = new URL(file.url);
   if (url.protocol !== 'https:' || !(url.hostname === 'modrinth.com' || url.hostname.endsWith('.modrinth.com'))) throw new Error('Modrinth returned an unsafe asset download URL.');
-  if (Number(file.size) > MODRINTH_MAX_ASSET_SIZE) throw new Error('This resource pack or shader pack is larger than Eclipse allows.');
+  if (Number(file.size) > MODRINTH_MAX_ASSET_SIZE) throw new Error('This resource pack or shader pack is larger tha Night allows.');
   return file;
 }
 
@@ -1929,14 +2391,14 @@ async function downloadModrinthAssetZip(file, destination) {
     const finalUrl = new URL(response.url);
     if (finalUrl.protocol !== 'https:' || !(finalUrl.hostname === 'modrinth.com' || finalUrl.hostname.endsWith('.modrinth.com'))) throw new Error('Modrinth redirected to an unsafe asset download URL.');
     const contentLength = Number(response.headers.get('content-length'));
-    if (contentLength > maxBytes) throw new Error('This resource pack or shader pack is larger than Eclipse allows.');
+    if (contentLength > maxBytes) throw new Error('This resource pack or shader pack is larger tha Night allows.');
     let received = 0;
     const algorithm = file.hashes.sha512 ? 'sha512' : 'sha1';
     const hash = crypto.createHash(algorithm);
     const meter = new (require('stream').Transform)({
       transform(chunk, encoding, callback) {
         received += chunk.length;
-        if (received > maxBytes) return callback(new Error('This resource pack or shader pack is larger than Eclipse allows.'));
+        if (received > maxBytes) return callback(new Error('This resource pack or shader pack is larger tha Night allows.'));
         hash.update(chunk);
         callback(null, chunk);
       }
@@ -2100,7 +2562,7 @@ async function installModrinthProject(event, folder, projectId, duringInstanceIn
             versionInfo = await dependencyVersionCache.get(dependency.version_id);
           }
           const dependencyId = dependency.project_id || versionInfo?.project_id || '';
-          if (!dependencyId) throw new Error(`${label} has a required external dependency that Eclipse cannot resolve automatically.`);
+          if (!dependencyId) throw new Error(`${label} has a required external dependency that Night cannot resolve automatically.`);
           const project = await getProject(dependencyId);
           return {
             id: dependencyId,
@@ -2111,7 +2573,7 @@ async function installModrinthProject(event, folder, projectId, duringInstanceIn
       await Promise.all(requiredDependencies.map(async dependency => {
         const dependencyId = dependency.id;
         const dependencyName = dependency.name;
-        if (!dependencyId) throw new Error(`${label} has a required external dependency that Eclipse cannot resolve automatically.`);
+        if (!dependencyId) throw new Error(`${label} has a required external dependency that Night cannot resolve automatically.`);
         try {
           await visit(dependencyId, dependencyName, dependency.versionId, nextAncestry);
         } catch (error) {
@@ -2292,24 +2754,24 @@ async function installPerformanceMods(event, folder, instancePath, metadata) {
   if (metadata.useTLSkins === true) await downloadTLSkinMod(event, folder, instancePath, metadata.version, loader);
 }
 
-async function downloadEclipseReleaseAsset(url, destination, maxBytes, onProgress) {
+async function downloadNightReleaseAsset(url, destination, maxBytes, onProgress) {
   const source = new URL(url);
   if (source.protocol !== 'https:' || source.hostname !== 'github.com' || !source.pathname.startsWith('/thearmangaming1234-arch/StarEclipseLauncher/releases/download/')) {
-    throw new Error('The Eclipse customization download URL is invalid.');
+    throw new Error('The Night customization download URL is invalid.');
   }
   const response = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': LAUNCHER_USER_AGENT, Accept: 'application/octet-stream' } });
   const finalUrl = new URL(response.url || source.href);
-  if (!response.ok || !response.body) throw new Error(`Eclipse customization download failed with HTTP ${response.status}.`);
+  if (!response.ok || !response.body) throw new Error(`Night customization download failed with HTTP ${response.status}.`);
   if (finalUrl.protocol !== 'https:' || !(finalUrl.hostname === 'github.com' || finalUrl.hostname.endsWith('.githubusercontent.com'))) {
-    throw new Error('The Eclipse customization download redirected to an unexpected host.');
+    throw new Error('The Night customization download redirected to an unexpected host.');
   }
   const total = Number(response.headers.get('content-length')) || 0;
-  if (total > maxBytes) throw new Error('An Eclipse customization file is larger than Eclipse allows.');
+  if (total > maxBytes) throw new Error('An Night customization file is larger tha Night allows.');
   let received = 0;
   const meter = new (require('stream').Transform)({
     transform(chunk, encoding, callback) {
       received += chunk.length;
-      if (received > maxBytes) return callback(new Error('An Eclipse customization file is larger than Eclipse allows.'));
+      if (received > maxBytes) return callback(new Error('An Night customization file is larger tha Night allows.'));
       onProgress?.(received, total);
       callback(null, chunk);
     }
@@ -2319,7 +2781,7 @@ async function downloadEclipseReleaseAsset(url, destination, maxBytes, onProgres
     const fd = fs.openSync(destination, 'r');
     const signature = Buffer.alloc(4);
     try { fs.readSync(fd, signature, 0, 4, 0); } finally { fs.closeSync(fd); }
-    if (signature.toString('hex') !== '504b0304') throw new Error('An Eclipse customization download was not a valid ZIP archive.');
+    if (signature.toString('hex') !== '504b0304') throw new Error('An Night customization download was not a valid ZIP archive.');
     return received;
   } catch (error) {
     fs.rmSync(destination, { force: true });
@@ -2375,16 +2837,16 @@ function updateSelectedResourcePacks(instancePath) {
     if (lineIndex >= 0) lines[lineIndex] = updatedLine;
     else lines.push(updatedLine);
   };
-  // Minecraft gives later entries higher priority, so append Eclipse Essentials
+  // Minecraft gives later entries higher priority, so append Night Essentials
   // to keep it above packs users install later and the vanilla assets.
   updateList('resourcePacks', true);
   // The supplied pack uses an older pack_format; marking it accepted prevents the
-  // first game launch from prompting before applying Eclipse's bundled textures.
+  // first game launch from prompting before applying Night's bundled textures.
   updateList('incompatibleResourcePacks', true);
   fs.writeFileSync(optionsPath, `${lines.join('\n').replace(/\n*$/, '')}\n`, 'utf8');
 }
 
-async function ensureEclipseEssentialsPack(event, folder, instancePath, metadata) {
+async function ensureNightEssentialsPack(event, folder, instancePath, metadata) {
   const resourcePacksPath = path.join(instancePath, 'resourcepacks');
   fs.mkdirSync(resourcePacksPath, { recursive: true });
   const resourcePacksStat = fs.lstatSync(resourcePacksPath);
@@ -2393,7 +2855,7 @@ async function ensureEclipseEssentialsPack(event, folder, instancePath, metadata
   let existingPack = false;
   try {
     const stat = fs.lstatSync(destination);
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The Eclipse Essentials resource pack file is invalid.');
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The Night Essentials resource pack file is invalid.');
     existingPack = stat.size > 4 && await zipHasRootEntry(destination, 'pack.mcmeta');
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (!existingPack) {
@@ -2401,7 +2863,7 @@ async function ensureEclipseEssentialsPack(event, folder, instancePath, metadata
     const stagedPack = path.join(staging, ECLIPSE_ESSENTIALS_PACK_FILE);
     try {
       sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Downloading ECLIPSE Essentials resource pack', percent: null });
-      await downloadEclipseReleaseAsset(ECLIPSE_ESSENTIALS_PACK_URL, stagedPack, 64 * 1024 * 1024, (received, total) => {
+      await downloadNightReleaseAsset(ECLIPSE_ESSENTIALS_PACK_URL, stagedPack, 64 * 1024 * 1024, (received, total) => {
         sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Downloading ECLIPSE Essentials resource pack', percent: total ? Math.min(99, Math.round(received / total * 100)) : null });
       });
       fs.copyFileSync(stagedPack, destination);
@@ -2413,23 +2875,23 @@ async function ensureEclipseEssentialsPack(event, folder, instancePath, metadata
   fs.writeFileSync(path.join(instancePath, 'eclipse-instance.json'), JSON.stringify(metadata, null, 2), 'utf8');
 }
 
-async function installEclipseCustomization(event, folder, instancePath, metadata) {
+async function installNightCustomization(event, folder, instancePath, metadata) {
   const loader = String(metadata.loader || '').toLowerCase();
   let availableMods = [];
   if (loader === 'fabric' || loader === 'forge') {
-    sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Preparing Eclipse customization', percent: 92 });
-    const compatibility = await getEclipseCustomizationOptions(metadata.version, loader);
+    sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Preparing Night customization', percent: 92 });
+    const compatibility = await getNightCustomizationOptions(metadata.version, loader);
     availableMods = compatibility.filter(mod => mod.available);
     if (availableMods.length) {
       const staging = fs.mkdtempSync(path.join(app.getPath('temp'), 'eclipse-customization-config-'));
       const archive = path.join(staging, 'config.zip');
       const extracted = path.join(staging, 'extracted');
       try {
-        sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Downloading Eclipse menu and Discord configuration', percent: null });
+        sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Downloading Night menu and Discord configuration', percent: null });
         const downloads = await Promise.allSettled([
           installModrinthProject(event, folder, availableMods.map(mod => mod.id), true),
-          downloadEclipseReleaseAsset(ECLIPSE_CONFIG_ZIP_URL, archive, 16 * 1024 * 1024, (received, total) => {
-          sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Downloading Eclipse menu and Discord configuration', percent: total ? Math.min(99, Math.round(received / total * 100)) : null });
+          downloadNightReleaseAsset(ECLIPSE_CONFIG_ZIP_URL, archive, 16 * 1024 * 1024, (received, total) => {
+          sendInstallProgress(event, folder, { phase: 'eclipse-customization', status: 'Downloading Night menu and Discord configuration', percent: total ? Math.min(99, Math.round(received / total * 100)) : null });
           })
         ]);
         const failedDownload = downloads.find(result => result.status === 'rejected');
@@ -2441,12 +2903,12 @@ async function installEclipseCustomization(event, folder, instancePath, metadata
             const normalized = entry.fileName.replace(/\\/g, '/');
             const parts = normalized.split('/');
             if (!normalized || normalized.startsWith('/') || /^[a-z]:/i.test(normalized) || parts.includes('..') || entry.fileName.includes('\\')) {
-              throw new Error('The Eclipse customization config archive contains an unsafe path.');
+              throw new Error('The Night customization config archive contains an unsafe path.');
             }
             const mode = (entry.externalFileAttributes >> 16) & 0xF000;
-            if (mode === 0xA000) throw new Error('The Eclipse customization config archive contains a symbolic link.');
+            if (mode === 0xA000) throw new Error('The Night customization config archive contains a symbolic link.');
             uncompressedBytes += Number(entry.uncompressedSize) || 0;
-            if (uncompressedBytes > 32 * 1024 * 1024) throw new Error('The Eclipse customization config archive is larger than expected.');
+            if (uncompressedBytes > 32 * 1024 * 1024) throw new Error('The Night customization config archive is larger than expected.');
           }
         });
         const configPath = path.join(instancePath, 'config');
@@ -2455,13 +2917,13 @@ async function installEclipseCustomization(event, folder, instancePath, metadata
           if (mod.slug === 'fancymenu') {
             const source = path.join(extracted, 'fancymenu');
             const stat = fs.lstatSync(source);
-            if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('The Eclipse Menu configuration is missing from config.zip.');
+            if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('The Night Menu configuration is missing from config.zip.');
             fs.cpSync(source, path.join(configPath, 'fancymenu'), { recursive: true, force: true });
           }
           if (mod.slug === 'craftpresence') {
             const source = path.join(extracted, 'craftpresence.json');
             const stat = fs.lstatSync(source);
-            if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw new Error('The Eclipse Discord Rich Presence config is missing from config.zip.');
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw new Error('The Night Discord Rich Presence config is missing from config.zip.');
             JSON.parse(fs.readFileSync(source, 'utf8'));
             fs.copyFileSync(source, path.join(configPath, 'craftpresence.json'));
           }
@@ -2479,7 +2941,7 @@ async function installEclipseCustomization(event, folder, instancePath, metadata
   } else {
     metadata.eclipseCustomizationBuiltInMods = [];
   }
-  await ensureEclipseEssentialsPack(event, folder, instancePath, metadata);
+  await ensureNightEssentialsPack(event, folder, instancePath, metadata);
 }
 
 async function installJavaRuntime(component, progress) {
@@ -2602,7 +3064,7 @@ async function prepareCustomLoader(instancePath, version, loader, progress) {
   const java = progress.runtimeJavaPath;
   if (!java) throw new Error('The Java runtime is not ready for the Forge installer.');
   // Forge's client installer refuses to install into a fresh game directory unless
-  // the official launcher has already created launcher_profiles.json. Eclipse owns
+  // the official launcher has already created launcher_profiles.json. Night owns
   // this isolated instance directory, so provide the minimal profile container the
   // installer expects instead of asking users to launch another launcher first.
   const launcherProfilesPath = path.join(instancePath, 'launcher_profiles.json');
@@ -2682,8 +3144,8 @@ async function installCustomInstance(event, folder) {
     ]);
     const setupFailure = setupResults.find(result => result.status === 'rejected');
     if (setupFailure) throw setupFailure.reason;
-    await installEclipseCustomization(event, folder, instancePath, updated);
-    fs.writeFileSync(marker, 'Custom instance runtime and loader installed by Eclipse Launcher.\n');
+    await installNightCustomization(event, folder, instancePath, updated);
+    fs.writeFileSync(marker, 'Custom instance runtime and loader installed by Night Launcher.\n');
     if (!isInstanceInstalled(folder, updated)) {
       fs.rmSync(marker, { force: true });
       throw new Error('The instance did not pass its final installation checks.');
@@ -2773,11 +3235,11 @@ async function installInstance(event, folder) {
     fs.rmSync(markerPath, { force: true });
     const setupResults = await Promise.allSettled([
       downloadMinecraftDependencies(event, folder, instancePath, installedMetadata),
-      ensureEclipseEssentialsPack(event, folder, instancePath, installedMetadata)
+      ensureNightEssentialsPack(event, folder, instancePath, installedMetadata)
     ]);
     const setupFailure = setupResults.find(result => result.status === 'rejected');
     if (setupFailure) throw setupFailure.reason;
-    fs.writeFileSync(markerPath, 'Installed and verified by Eclipse Launcher.\n', 'utf8');
+    fs.writeFileSync(markerPath, 'Installed and verified by Night Launcher.\n', 'utf8');
     if (!isInstanceInstalled(folder, installedMetadata)) {
       fs.rmSync(markerPath, { force: true });
       throw new Error('The instance did not pass its final installation checks.');
@@ -2942,7 +3404,7 @@ function importedPackHasFancyMenu(instancePath) {
   return listJarFiles(modsPath).some(fileName => normalizeModIdentity(baseJarName(fileName)).includes('fancymenu'));
 }
 
-async function addEclipseThemeToImportedPack(folder, instancePath, metadata) {
+async function addNightThemeToImportedPack(folder, instancePath, metadata) {
   if (importedPackHasFancyMenu(instancePath)) {
     metadata.eclipseCustomization = true;
     return 'already-present';
@@ -2970,7 +3432,7 @@ async function addEclipseThemeToImportedPack(folder, instancePath, metadata) {
   try {
     const archive = path.join(staging, 'config.zip');
     const extracted = path.join(staging, 'extracted');
-    await downloadEclipseReleaseAsset(ECLIPSE_CONFIG_ZIP_URL, archive, 16 * 1024 * 1024);
+    await downloadNightReleaseAsset(ECLIPSE_CONFIG_ZIP_URL, archive, 16 * 1024 * 1024);
     let uncompressedBytes = 0;
     await extractZip(archive, {
       dir: extracted,
@@ -2978,17 +3440,17 @@ async function addEclipseThemeToImportedPack(folder, instancePath, metadata) {
         const normalized = entry.fileName.replace(/\\/g, '/');
         const parts = normalized.split('/');
         if (!normalized || normalized.startsWith('/') || /^[a-z]:/i.test(normalized) || parts.includes('..') || entry.fileName.includes('\\')) {
-          throw new Error('The Eclipse customization config archive contains an unsafe path.');
+          throw new Error('The Night customization config archive contains an unsafe path.');
         }
         const mode = (entry.externalFileAttributes >> 16) & 0xF000;
-        if (mode === 0xA000) throw new Error('The Eclipse customization config archive contains a symbolic link.');
+        if (mode === 0xA000) throw new Error('The Night customization config archive contains a symbolic link.');
         uncompressedBytes += Number(entry.uncompressedSize) || 0;
-        if (uncompressedBytes > 32 * 1024 * 1024) throw new Error('The Eclipse customization config archive is larger than expected.');
+        if (uncompressedBytes > 32 * 1024 * 1024) throw new Error('The Night customization config archive is larger than expected.');
       }
     });
     const source = path.join(extracted, 'fancymenu');
     const stat = fs.lstatSync(source);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('The Eclipse Menu configuration is missing from config.zip.');
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('The Night Menu configuration is missing from config.zip.');
     const configPath = path.join(instancePath, 'config');
     fs.mkdirSync(configPath, { recursive: true });
     fs.cpSync(source, path.join(configPath, 'fancymenu'), { recursive: true, force: true });
@@ -3003,17 +3465,17 @@ async function addEclipseThemeToImportedPack(folder, instancePath, metadata) {
     ...(Array.isArray(metadata.eclipseCustomizationBuiltInMods) ? metadata.eclipseCustomizationBuiltInMods : []),
     ...importedBuiltIns
   ])];
-  await ensureEclipseEssentialsPack(null, folder, instancePath, metadata);
+  await ensureNightEssentialsPack(null, folder, instancePath, metadata);
   return 'added';
 }
 
-async function importModpackFolder(sourcePath, importMode, addEclipseTheme = true) {
+async function importModpackFolder(sourcePath, importMode, addNightTheme = true) {
   const source = path.resolve(sourcePath);
   const sourceStat = fs.lstatSync(source);
   const isZip = sourceStat.isFile() && path.extname(source).toLowerCase() === '.zip';
   if ((!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) && !isZip) throw new Error('Choose a modpack folder or .zip file.');
   const instancesRoot = path.resolve(instancesDir);
-  if (source === instancesRoot || source.startsWith(`${instancesRoot}${path.sep}`)) throw new Error('Choose a modpack folder outside Eclipse’s instances folder.');
+  if (source === instancesRoot || source.startsWith(`${instancesRoot}${path.sep}`)) throw new Error('Choose a modpack folder outside Night’s instances folder.');
   let extractionRoot = '';
   let importRoot = source;
   if (isZip) {
@@ -3085,9 +3547,9 @@ async function importModpackFolder(sourcePath, importMode, addEclipseTheme = tru
       builtInMods: Array.isArray(inspected.existingMetadata.builtInMods) ? inspected.existingMetadata.builtInMods : []
     };
     fs.writeFileSync(path.join(destination, 'eclipse-instance.json'), JSON.stringify(metadata, null, 2), 'utf8');
-    fs.writeFileSync(path.join(destination, 'downloaded.txt'), 'Imported and prepared by Eclipse Launcher.\n', 'utf8');
-    const eclipseThemeStatus = addEclipseTheme
-      ? await addEclipseThemeToImportedPack(folder, destination, metadata)
+    fs.writeFileSync(path.join(destination, 'downloaded.txt'), 'Imported and prepared by Night Launcher.\n', 'utf8');
+    const eclipseThemeStatus = addNightTheme
+      ? await addNightThemeToImportedPack(folder, destination, metadata)
       : (metadata.eclipseCustomization = false, 'disabled');
     fs.writeFileSync(path.join(destination, 'eclipse-instance.json'), JSON.stringify(metadata, null, 2), 'utf8');
     if (!isInstanceInstalled(folder, metadata)) throw new Error('The imported folder is missing a required Minecraft profile or runtime file.');
@@ -3106,7 +3568,7 @@ async function importModpackFolder(sourcePath, importMode, addEclipseTheme = tru
   } catch (error) {
     if (movedSource && fs.existsSync(destination) && !fs.existsSync(source)) {
       try { await fs.promises.rename(destination, source); }
-      catch { throw new Error(`Import failed and Eclipse could not move the folder back. Your modpack is at ${destination}. ${error.message}`); }
+      catch { throw new Error(`Import failed and Night could not move the folder back. Your modpack is at ${destination}. ${error.message}`); }
     } else if (fs.existsSync(destination)) {
       await fs.promises.rm(destination, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 });
     }
@@ -3244,13 +3706,14 @@ function normalizeSettings(settings = {}) {
   const glassStrength = Number.isFinite(Number(settings.glassStrength)) ? Math.max(0, Math.min(100, Math.round(Number(settings.glassStrength)))) : 62;
   const backgroundBlur = Number.isFinite(Number(settings.backgroundBlur)) ? Math.max(0, Math.min(32, Math.round(Number(settings.backgroundBlur)))) : 16;
   const performanceMode = settings.performanceMode === true;
+  const modsPagePerformanceMode = settings.modsPagePerformanceMode !== false;
   const quickLaunchLevel = ['off', 'min', 'max'].includes(settings.quickLaunchLevel) ? settings.quickLaunchLevel : 'min';
   const requestedSidebarOrder = Array.isArray(settings.sidebarOrder) ? settings.sidebarOrder.filter(page => sidebarPages.includes(page)) : [];
   const sidebarOrder = [...new Set(requestedSidebarOrder), ...sidebarPages.filter(page => !requestedSidebarOrder.includes(page))];
   const newsEnabled = settings.newsEnabled !== false;
   const pinnedInstances = Array.isArray(settings.pinnedInstances) ? [...new Set(settings.pinnedInstances.filter(folder => typeof folder === 'string'))] : [];
   const modsInstanceFolder = typeof settings.modsInstanceFolder === 'string' ? settings.modsInstanceFolder : '';
-  return { ...settings, theme: 'dark', accentColor, glassStrength, backgroundBlur, performanceMode, quickLaunchLevel, animationSpeed, playAnimationSpeed, launchAction, lastAccountType, memoryAllocationMb, memoryAllocationMaxMb, minecraftResolutionWidth, minecraftResolutionHeight, minecraftFullscreen, showPlaytime, playtimePosition, showFriendsBox, showQuickLaunch, performanceModsEnabledByDefault, utilityModsEnabledByDefault, useTLSkinsEnabledByDefault, newsEnabled, sidebarOrder, pinnedInstances, modsInstanceFolder, profiles: normalizedProfiles, selectedProfileId: selectedProfile.id, profile: selectedProfile };
+  return { ...settings, theme: 'dark', accentColor, glassStrength, backgroundBlur, performanceMode, modsPagePerformanceMode, quickLaunchLevel, animationSpeed, playAnimationSpeed, launchAction, lastAccountType, memoryAllocationMb, memoryAllocationMaxMb, minecraftResolutionWidth, minecraftResolutionHeight, minecraftFullscreen, showPlaytime, playtimePosition, showFriendsBox, showQuickLaunch, performanceModsEnabledByDefault, utilityModsEnabledByDefault, useTLSkinsEnabledByDefault, newsEnabled, sidebarOrder, pinnedInstances, modsInstanceFolder, profiles: normalizedProfiles, selectedProfileId: selectedProfile.id, profile: selectedProfile };
 }
 
 function getMaximumMemoryAllocationMb() {
@@ -3535,7 +3998,7 @@ async function exchangeMicrosoftForMinecraft(msaAccessToken, legacy = false) {
   if (!minecraftResponse.ok) {
     const detail = String(minecraft.errorMessage || minecraft.error || minecraft.Message || '');
     if (minecraftResponse.status === 403 && /invalid app registration/i.test(detail)) {
-      throw new Error('Microsoft sign-in worked, but Minecraft Services rejected this app registration. Eclipse needs its own Microsoft public Client ID approved for Minecraft Services.');
+      throw new Error('Microsoft sign-in worked, but Minecraft Services rejected this app registration. Night needs its own Microsoft public Client ID approved for Minecraft Services.');
     }
     throw new Error(detail || `Minecraft sign-in failed (HTTP ${minecraftResponse.status}).`);
   }
@@ -3771,7 +4234,7 @@ function createNewsWindow(parent, url) {
     parent,
     modal: false,
     backgroundColor: '#070b16',
-    title: 'Eclipse — Minecraft News',
+    title: 'Night Client — Minecraft News',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -3873,14 +4336,14 @@ function initializeAutoUpdates() {
   autoUpdater.on('checking-for-update', () => appendLauncherLog('Updater', 'Checking the GitHub release feed.'));
   autoUpdater.on('update-available', info => {
     lastUpdateProgressLog = -10;
-    appendLauncherLog('Updater', `Found Eclipse ${info.version}; downloading the update.`);
+    appendLauncherLog('Updater', `Found Night ${info.version}; downloading the update.`);
     sendUpdateNotice(info.version);
     autoUpdater.downloadUpdate().catch(error => {
       appendLauncherLog('Updater error', `Could not download the full update package: ${error?.stack || error?.message || error}`);
     });
   });
   autoUpdater.on('update-not-available', info => {
-    appendLauncherLog('Updater', `Eclipse ${info.version || LAUNCHER_VERSION} is up to date.`);
+    appendLauncherLog('Updater', `Night ${info.version || LAUNCHER_VERSION} is up to date.`);
   });
   autoUpdater.on('download-progress', progress => {
     const percent = Math.floor((progress.percent || 0) / 10) * 10;
@@ -3891,7 +4354,7 @@ function initializeAutoUpdates() {
   });
   autoUpdater.on('update-downloaded', async info => {
     downloadedUpdateVersion = info.version;
-    appendLauncherLog('Updater', `Eclipse ${info.version} has been downloaded and is ready to install.`);
+    appendLauncherLog('Updater', `Night ${info.version} has been downloaded and is ready to install.`);
     sendUpdateNotice(info.version);
     sendUpdateReady(info.version);
   });
@@ -3909,12 +4372,12 @@ function initializeAutoUpdates() {
 
 app.whenReady().then(() => {
   ensureDirs();
-  appendLauncherLog('Launcher', `Eclipse ${app.getVersion()} started.`);
+  appendLauncherLog('Launcher', `Night ${app.getVersion()} started.`);
 
   ipcMain.handle('diagnostics:list', () => listDiagnosticLogs());
   ipcMain.handle('diagnostics:read', (_, id) => readDiagnosticLog(id));
   ipcMain.handle('diagnostics:delete-crash-report', (_, id) => deleteDiagnosticCrashReport(id));
-  ipcMain.handle('app:version', () => LAUNCHER_VERSION);
+  ipcMain.handle('app:version', () => `${LAUNCHER_VERSION}${isDev ? ' [DEV]' : ''}`);
   ipcMain.handle('updates:pending-changelog', async () => {
     const pendingFile = path.join(app.getPath('userData'), 'pending-update-changelog.json');
     let pending;
@@ -3942,15 +4405,15 @@ app.whenReady().then(() => {
       ? path.join(process.resourcesPath, 'EclipseUpdateScreen.exe')
       : path.join(appRoot, 'build', 'EclipseUpdateScreen.exe');
     const imagePath = app.isPackaged
-      ? path.join(process.resourcesPath, 'eclipse-updating-screen.jpg')
-      : path.join(assetsDirectory, 'eclipse-updating-screen.jpg');
+      ? path.join(process.resourcesPath, 'night-updating-screen.jpg')
+      : path.join(assetsDirectory, 'night-updating-screen.jpg');
     const helperDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'eclipse-update-screen-'));
     const temporaryHelperPath = path.join(helperDirectory, 'EclipseUpdateScreen.exe');
-    const temporaryImagePath = path.join(helperDirectory, 'eclipse-updating-screen.jpg');
+    const temporaryImagePath = path.join(helperDirectory, 'night-updating-screen.jpg');
     const readyFile = path.join(helperDirectory, 'screen.ready');
     const helperLog = path.join(app.getPath('userData'), 'logs', 'update-progress.log');
     if (!fs.existsSync(helperPath) || !fs.existsSync(imagePath)) {
-      throw new Error('The Eclipse update screen files are missing from this installation.');
+      throw new Error('The Night update screen files are missing from this installation.');
     }
     fs.copyFileSync(helperPath, temporaryHelperPath);
     fs.copyFileSync(imagePath, temporaryImagePath);
@@ -3981,7 +4444,7 @@ app.whenReady().then(() => {
       website: 'https://eclipse-launcher.github.io/'
     };
     const url = urls[destination];
-    if (!url) throw new Error('That Eclipse community link is not available.');
+    if (!url) throw new Error('That Night community link is not available.');
     await shell.openExternal(url);
   });
   ipcMain.on('diagnostics:renderer-error', (_event, report) => {
@@ -4072,7 +4535,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle('profile:remove', (_, profileId) => {
     const settings = readSettings();
-    if (settings.profiles.length < 2) throw new Error('Keep at least one profile in Eclipse.');
+    if (settings.profiles.length < 2) throw new Error('Keep at least one profile in Night.');
     settings.profiles = settings.profiles.filter(profile => profile.id !== profileId);
     if (settings.selectedProfileId === profileId) settings.selectedProfileId = settings.profiles[0].id;
     writeSettings(settings);
@@ -4108,7 +4571,7 @@ app.whenReady().then(() => {
     if (selection.canceled || !selection.filePaths[0]) return null;
     return selection.filePaths[0];
   });
-  ipcMain.handle('instance:import-modpack', (_, folder, mode, addEclipseTheme) => importModpackFolder(folder, mode, addEclipseTheme !== false));
+  ipcMain.handle('instance:import-modpack', (_, folder, mode, addNightTheme) => importModpackFolder(folder, mode, addNightTheme !== false));
 
   ipcMain.handle('instance:create', async (_, options = {}) => {
     ensureDirs();
@@ -4207,7 +4670,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle('performance:options', async (_, version, loader) => getPerformanceModOptions(version, loader));
   ipcMain.handle('utility:options', async (_, version, loader) => getUtilityModOptions(version, loader));
-  ipcMain.handle('eclipse-customization:options', async (_, version, loader) => getEclipseCustomizationOptions(version, loader));
+  ipcMain.handle('eclipse-customization:options', async (_, version, loader) => getNightCustomizationOptions(version, loader));
   ipcMain.handle('tlskins:options', async (_, version, loader) => getTLSkinModOptions(version, loader));
 
   ipcMain.handle('mods:list', async (_, folder) => {
@@ -4219,8 +4682,12 @@ app.whenReady().then(() => {
       ]);
     } finally { clearTimeout(timeout); }
   });
+  ipcMain.handle('mods:check-updates', (_, folder) => getModrinthModUpdates(folder));
+  ipcMain.handle('mods:update', (_, folder, updates) => updateModrinthMods(folder, updates));
   ipcMain.handle('mods:open-folder', (_, folder, assetType) => openInstanceModsFolder(folder, assetType));
   ipcMain.handle('mods:assets-list', (_, folder, assetType) => listInstanceAssets(folder, assetType));
+  ipcMain.handle('mods:assets-check-updates', (_, folder, assetType) => checkInstanceAssetUpdates(folder, assetType));
+  ipcMain.handle('mods:assets-update', (_, folder, assetType, updates) => updateInstanceAssets(folder, assetType, updates));
   ipcMain.handle('mods:assets-remove', (_, folder, fileName, assetType) => removeInstanceAsset(folder, fileName, assetType));
   ipcMain.handle('mods:assets-install', (event, folder, projectId, assetType) => installModrinthAsset(event, folder, projectId, assetType));
   ipcMain.handle('mods:set-enabled', (_, folder, fileName, enabled) => setInstanceModEnabled(folder, fileName, Boolean(enabled)));
@@ -4257,7 +4724,7 @@ app.whenReady().then(() => {
       metadata = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
     } catch { throw new Error('The instance profile file is missing or invalid.'); }
     if (INSTANCE_RELEASES[folder] || (typeof metadata.eclipseReleaseKey === 'string' && INSTANCE_RELEASES[metadata.eclipseReleaseKey])) {
-      throw new Error('By Eclipse instances cannot be renamed.');
+      throw new Error('By Night instances cannot be renamed.');
     }
     const existingFolders = fs.readdirSync(instancesDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && entry.name !== folder);
     for (const entry of existingFolders) {
@@ -4316,8 +4783,8 @@ app.whenReady().then(() => {
     }
     const metadataPath = path.join(instancePath, 'eclipse-instance.json');
     let metadataStat;
-    try { metadataStat = fs.lstatSync(metadataPath); } catch { throw new Error('The instance profile file is missing, so Eclipse cannot safely remove this instance.'); }
-    if (!metadataStat.isFile() || metadataStat.isSymbolicLink()) throw new Error('The instance profile file is invalid, so Eclipse cannot safely remove this instance.');
+    try { metadataStat = fs.lstatSync(metadataPath); } catch { throw new Error('The instance profile file is missing, so Night cannot safely remove this instance.'); }
+    if (!metadataStat.isFile() || metadataStat.isSymbolicLink()) throw new Error('The instance profile file is invalid, so Night cannot safely remove this instance.');
 
     let removedEntries = 0;
     const customInstanceDeleted = metadata.customInstance === true;
@@ -4367,7 +4834,7 @@ app.whenReady().then(() => {
     const { metadata: profileMetadata } = getInstanceMetadata(folder);
     const release = getInstanceRelease(folder, profileMetadata);
     if (!release) throw new Error('That Minecraft instance could not be found.');
-    if (activeInstanceLaunches.size || pendingInstanceLaunches.size) throw new Error('Minecraft is already starting or running from Eclipse. Close it before launching another instance.');
+    if (activeInstanceLaunches.size || pendingInstanceLaunches.size) throw new Error('Minecraft is already starting or running from Night. Close it before launching another instance.');
     if (activeModInstalls.has(folder)) throw new Error('Wait for this instance’s mod installation to finish before launching it.');
     const instanceDir = path.join(instancesDir, folder);
     appendLauncherLog('Launch', `Starting ${String(profileMetadata.name || folder)} (${String(profileMetadata.version || 'unknown')} ${String(profileMetadata.loader || 'unknown')}).`);
@@ -4504,13 +4971,13 @@ app.whenReady().then(() => {
       if (/Loading \d+ mods:/.test(output)) launchProgress.advance(92, true);
       // Recent Minecraft releases log this after creating the game window and
       // completing client startup. The older 26.2-only check left newer releases
-      // (such as 26.3) showing Eclipse's loading state after Minecraft was ready.
+      // (such as 26.3) showing Night's loading state after Minecraft was ready.
       // These messages are emitted as soon as SDL/GLFW creates Minecraft's window,
       // before resource and loading-screen work finishes. React here instead of
       // waiting for later startup-complete messages, without polling or delaying launch.
       if (/Created window using SDL video driver|Created:\s*\d+x\d+x/i.test(output)) markMinecraftWindowOpened();
       else if (/Game took [\d.]+ seconds to start|Sound engine started/.test(output)) markMinecraftWindowOpened();
-      // Bring Eclipse back as soon as Minecraft starts its normal shutdown,
+      // Bring Night back as soon as Minecraft starts its normal shutdown,
       // even if mod/native cleanup keeps the Java process alive for a while.
       if (/\[Render thread\/INFO\]:\s*Stopping!/.test(output)) restoreLauncherWindow();
       if (loggedMinecraftErrors < 12) {
